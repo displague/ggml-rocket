@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: MIT
 // Copyright (C) 2026 The ggml-rocket authors
 /*
  * test-rocket-placement.cpp — placement-gate regression guard for the rocket backend's
@@ -28,6 +28,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>       // strcmp
+#include <functional>
 #include <unistd.h>      // fork/_exit — one child per cached-getenv MoE mode
 #include <sys/wait.h>
 
@@ -46,15 +47,18 @@ static bool mm_supported(ggml_backend_dev_t dev, int K, int N, int M, ggml_type 
 // The same 2D mul_mat with one op_params slot written: a precision declaration (ggml.h,
 // [TAG_GGML_PREC]; slot 0 the accumulator, 3 the activation) or the op hint (slot 1). The slot
 // is written directly rather than through ggml_prec_set_*, which ggml before 0.25 lacks, so the
-// case builds against every host this backend supports.
+// case builds against every host this backend supports. `scale_src`, when given, is the source
+// slot a quantization scale is attached at (ggml_mul_mat_ext's 2 for the weight's, 3 for the
+// activation's).
 static bool mm_declared(ggml_backend_dev_t dev, int K, int N, int M, ggml_type wt,
-                        int slot, int32_t value) {
+                        int slot, int32_t value, int scale_src = 0) {
     ggml_init_params ip = { ggml_tensor_overhead()*4 + ggml_graph_overhead(), NULL, true };
     ggml_context * ctx = ggml_init(ip);
     ggml_tensor * W = ggml_new_tensor_2d(ctx, wt, K, N);
     ggml_tensor * X = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, M);
-    ggml_tensor * dst = ggml_mul_mat(ctx, W, X);
+    ggml_tensor * dst = rk_mul_mat(ctx, W, X);
     ((int32_t *) dst->op_params)[slot] = value;
+    if (scale_src) dst->src[scale_src] = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1);
     bool ok = ggml_backend_dev_supports_op(dev, dst);
     ggml_free(ctx);
     return ok;
@@ -104,11 +108,12 @@ static bool mm_offloaded(ggml_backend_dev_t dev, int K, int N, int M) {
 // the mask is [n_kv, n_tokens_pad] F16. The ggml constructor (ggml_flash_attn_ext)
 // already enforces head_dim / GQA / batch consistency, so this exercises the dtype and
 // size floors our gate adds: n_tokens>=min_t, n_kv>=min_kv, head_dim%32, K/V F16,
-// ALiBi off. (The V/mask-extent guards in supports_op defend against malformed graphs
-// the public constructor can't build, so they aren't reachable from here.)
+// ALiBi off. `edit`, when given, changes the built op before it is asked about: the extents
+// supports_op checks that the constructor does not, and the sources it can attach.
 static bool fa_supported(ggml_backend_dev_t dev, int head_dim, int n_tokens, int n_head,
                          int n_kv, int n_kv_heads, ggml_type kv_t, float max_bias,
-                         int32_t acc = 0) {
+                         int32_t acc = 0,
+                         const std::function<void(ggml_context *, ggml_tensor *)> & edit = nullptr) {
     ggml_init_params ip = { ggml_tensor_overhead()*8 + ggml_graph_overhead(), NULL, true };
     ggml_context * ctx = ggml_init(ip);
     ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, head_dim, n_tokens, n_head, 1);
@@ -118,6 +123,7 @@ static bool fa_supported(ggml_backend_dev_t dev, int head_dim, int n_tokens, int
     ggml_tensor * mask = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, n_kv, n_tok_pad);
     ggml_tensor * dst = ggml_flash_attn_ext(ctx, q, k, v, mask, 1.0f, max_bias, 0.0f);
     if (acc) ((int32_t *) dst->op_params)[3] = acc;   // the accumulator declaration's slot
+    if (edit) edit(ctx, dst);
     bool ok = ggml_backend_dev_supports_op(dev, dst);
     ggml_free(ctx);
     return ok;
@@ -129,16 +135,19 @@ static bool fa_supported(ggml_backend_dev_t dev, int head_dim, int n_tokens, int
 // identity the resident expert cache could hold it under.
 static bool moe_supported(ggml_backend_dev_t dev, int K, int N, int n_expert, int n_tokens,
                           ggml_type wt, const char * name, int n_used_in = 4,
-                          int32_t src1_prec = 0) {
+                          int32_t src1_prec = 0, int32_t acc_prec = 0, int b_slots = 1,
+                          const std::function<void(ggml_tensor *)> & edit = nullptr) {
     const int n_used = n_used_in;
     ggml_init_params ip = { ggml_tensor_overhead()*8 + ggml_graph_overhead(), NULL, true };
     ggml_context * ctx = ggml_init(ip);
     ggml_tensor * as  = ggml_new_tensor_3d(ctx, wt, K, N, n_expert);
     if (name) ggml_set_name(as, name);
-    ggml_tensor * b   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, K, 1, n_tokens);
+    ggml_tensor * b   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, K, b_slots, n_tokens);
     ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_used, n_tokens);
-    ggml_tensor * dst = ggml_mul_mat_id(ctx, as, b, ids);
+    ggml_tensor * dst = rk_mul_mat_id(ctx, as, b, ids);
     if (src1_prec) ((int32_t *) dst->op_params)[3] = src1_prec;   // the activation's slot
+    if (acc_prec)  ((int32_t *) dst->op_params)[0] = acc_prec;    // the accumulator's slot
+    if (edit) edit(dst);
     bool ok = ggml_backend_dev_supports_op(dev, dst);
     ggml_free(ctx);
     return ok;
@@ -168,7 +177,7 @@ static int moe_child(const char * moe, const char * budget_mb) {
     int fails = 0;
 
     // K/N are the int8 route's contract (K%32, N%32, K>=64, N>=64) and K picks a legal
-    // quant K-group; n_tokens clears the prefill floor (ROCKET_MOE_MIN_TOKENS, 512).
+    // quant K-group; n_tokens clears the prefill floor (ROCKET_MOE_MIN_TOKENS, 128).
     //
     // These are gpt-oss-20b's REAL expert dimensions, not a token 256x256, because the
     // placement gate now has a per-dispatch WORK floor (M_e * K * N) and a toy shape sits
@@ -190,6 +199,26 @@ static int moe_child(const char * moe, const char * budget_mb) {
                "MoE: Q8_0 experts, src1 F32 declared -> CPU (Mistral4's down_exps)" );
         CHECK( !moe_supported(dev, EK, EN, NE, NT, GGML_TYPE_Q8_0, "blk.21.ffn_down_exps.weight", 4, 20),
                "MoE: Q8_0 experts, src1 F16 declared -> CPU (the native route is int8)" );
+        // NVFP4 experts at Inkling-2-Mini's gate_up shape (2304x2304, 8 used; 32 of its 128
+        // experts, which keeps M_e at 128 and the reservation small). llama.cpp declares a BF16
+        // accumulator on every NVFP4 matmul. The native route's int32 partials and fp32 combine
+        // meet it, and so does the pre-scaled fp16 fallback; an F32 declaration is still met
+        // by no route. The decline comes first: it charges nothing to the ledger.
+        CHECK( !moe_supported(dev, 2304, 2304, 32, NT, GGML_TYPE_NVFP4,
+                              "blk.22.ffn_gate_up_exps.weight", 8, 0, 10),
+               "MoE: NVFP4 experts, acc F32 declared  -> CPU" );
+        CHECK( moe_supported(dev, 2304, 2304, 32, NT, GGML_TYPE_NVFP4,
+                             "blk.23.ffn_gate_up_exps.weight", 8, 0, 15) == !rk76,
+               rk76 ? "MoE: NVFP4 experts, acc BF16 declared -> CPU (rk3576)"
+                    : "MoE: NVFP4 experts, acc BF16 declared -> offload (int8 native, pre-scaled fallback)" );
+        // A scale operand (ggml_mul_mat_id_ext's src[3] and src[4]) is applied by no route.
+        for (int slot = 3; slot <= 4; slot++) {
+            CHECK( !moe_supported(dev, 2304, 2304, 32, NT, GGML_TYPE_NVFP4,
+                                  "blk.24.ffn_gate_up_exps.weight", 8, 0, 15, 1,
+                                  [slot](ggml_tensor * d) { d->src[slot] = d->src[1]; }),
+                   slot == 3 ? "MoE: NVFP4 experts, weight scale operand -> CPU"
+                             : "MoE: NVFP4 experts, activation scale operand -> CPU" );
+        }
         // A quantized expert stack that fits: the native-quant route, which is the only MoE
         // route measured to WIN. RK3576 declines it -- there is no encoder for this
         // datapath on that part, so claiming it would hand the scheduler host-reference work.
@@ -210,49 +239,67 @@ static int moe_child(const char * moe, const char * budget_mb) {
         // The shape contract, same int8 k-group/N-group the dense W8A8 route uses.
         CHECK( !moe_supported(dev, 80, EN, NE, NT, GGML_TYPE_Q8_0, "blk.3.ffn_gate_exps.weight"),
                "MoE: K%32!=0 (K=80)             -> CPU" );
-        // THE PER-EXPERT ROW FLOOR, which is an architecture property and not a prompt one.
-        // Both cases below clear the n_tokens gate; what separates them is n_used/n_expert.
-        // gpt-oss's 4-of-32 gives 512 tokens -> 64 rows an expert, at the granule, and it
-        // wins. DeepSeek-V2-Lite's 6-of-64 gives 48 -- under the granule its GEMM is padded
-        // up to -- and it measured 19.09 t/s against 26.04 with the experts on the CPU, a 27%
-        // regression at 100% residency. Declining it is what keeps the default safe on a
-        // model nobody re-benched before flipping the flag.
+        // THREE FLOORS, and each pair below isolates one of them: the declined case clears the
+        // other two, and the accepted case differs from it by one token. The values are the
+        // defaults (ROCKET_MOE_MIN_TOKENS 128, ROCKET_MOE_M_BUCKET 16, ROCKET_MOE_MIN_WORK 30
+        // MMAC); see supports_op for the map they are fitted to.
+        //
+        // The default -ub on the two models the old floors declined or admitted on rows alone.
+        // gpt-oss's 4-of-32 gives 512 tokens 64 rows an expert (531 MMAC a dispatch);
+        // DeepSeek-V2-Lite's 6-of-64 gives 48 (138 MMAC). Both win: 2.55x and 1.52x forced at
+        // pp512 in one micro-batch, steady state, and DeepSeek 1.46x at pp2048 -ub 512
+        // [HW sweep 2026-11-24].
         CHECK( moe_supported(dev, EK, EN, 32, 512, GGML_TYPE_Q8_0,
                              "blk.4.ffn_gate_exps.weight", 4) == !rk76,
-               rk76 ? "MoE: 4-of-32, M_e=64 (at granule) -> CPU (no expert encoder on rk3576)"
-                    : "MoE: 4-of-32, M_e=64 (at granule) -> offload" );
-        CHECK( !moe_supported(dev, DK, DN, 64, 512, GGML_TYPE_Q8_0,
-                              "blk.5.ffn_gate_exps.weight", 6),
-               "MoE: 6-of-64, M_e=48 (under granule) -> CPU (the GEMM would be padding)" );
+               rk76 ? "MoE: 4-of-32, M_e=64, 531 MMAC  -> CPU (no expert encoder on rk3576)"
+                    : "MoE: 4-of-32, M_e=64, 531 MMAC  -> offload" );
+        CHECK( moe_supported(dev, DK, DN, 64, 512, GGML_TYPE_Q8_0,
+                             "blk.5.ffn_gate_exps.weight", 6) == !rk76,
+               rk76 ? "MoE: 6-of-64, M_e=48, 138 MMAC  -> CPU (rk3576)"
+                    : "MoE: 6-of-64, M_e=48, 138 MMAC  -> offload" );
         CHECK( moe_supported(dev, DK, DN, 64, 2048, GGML_TYPE_Q8_0,
                              "blk.6.ffn_gate_exps.weight", 6) == !rk76,
-               rk76 ? "MoE: 6-of-64, M_e=192 at pp2048      -> CPU (rk3576)"
-                    : "MoE: 6-of-64, M_e=192 at pp2048      -> offload (same model, longer prefill)" );
+               rk76 ? "MoE: 6-of-64, M_e=192 at pp2048 -> CPU (rk3576)"
+                    : "MoE: 6-of-64, M_e=192 at pp2048 -> offload" );
 
-        // THE PER-DISPATCH WORK FLOOR, which is the floor the row floor cannot be. These
-        // three cells are the measurement that put it there: the SAME per-expert row count
-        // is a win on one architecture and a loss on the other, because the work a dispatch
-        // carries is M_e * K * N and gpt-oss's expert GEMM is 2.88x DeepSeek-V2-Lite's.
-        // Measured 2026-08-27 (default / experts-on-CPU, 100% resident, 0 streamed):
-        // gpt-oss M_e=96 reads 1.77x, DeepSeek M_e=96 reads 0.94x, DeepSeek M_e=144 1.25x.
-        // A row floor has no value that separates the first two. See supports_op.
-        CHECK( moe_supported(dev, EK, EN, 32, 768, GGML_TYPE_Q8_0,
-                             "blk.7.ffn_gate_exps.weight", 4) == !rk76,
-               rk76 ? "MoE: 4-of-32 M_e=96, 796 MMAC/dispatch -> CPU (rk3576)"
-                    : "MoE: 4-of-32 M_e=96, 796 MMAC/dispatch -> offload" );
-        // M_e=72 is the measured LOSER and the cell that proves a row floor cannot work: it
-        // clears the granule (72 >= 64) and still reads 0.94x over four adjacent pairs, none
-        // above 0.970, while gpt-oss at a LOWER row count (64) reads 1.64x.
-        CHECK( !moe_supported(dev, DK, DN, 64, 768, GGML_TYPE_Q8_0,
-                              "blk.10.ffn_gate_exps.weight", 6),
-               "MoE: 6-of-64 M_e=72, 208 MMAC/dispatch -> CPU (over the granule, under the work floor)" );
-        CHECK( !moe_supported(dev, DK, DN, 64, 1024, GGML_TYPE_Q8_0,
-                              "blk.8.ffn_gate_exps.weight", 6),
-               "MoE: 6-of-64 M_e=96, 277 MMAC/dispatch -> CPU (the boundary cell)" );
-        CHECK( moe_supported(dev, DK, DN, 64, 1536, GGML_TYPE_Q8_0,
-                             "blk.9.ffn_gate_exps.weight", 6) == !rk76,
-               rk76 ? "MoE: 6-of-64 M_e=144, 415 MMAC/dispatch -> CPU (rk3576)"
-                    : "MoE: 6-of-64 M_e=144, 415 MMAC/dispatch -> offload (over the floor)" );
+        // THE TOKEN FLOOR. 4-of-8 at gpt-oss's shape gives 127 tokens 63 rows and 522 MMAC,
+        // over the row and work floors, so only the token floor declines it. 4-of-32 at 128
+        // tokens is M_e 16 and 133 MMAC, where gpt-oss measured 1.68x.
+        CHECK( !moe_supported(dev, EK, EN, NE, 127, GGML_TYPE_Q8_0,
+                              "blk.7.ffn_gate_exps.weight", 4),
+               "MoE: n_tokens=127, M_e=63, 522 MMAC -> CPU (under the token floor)" );
+        CHECK( moe_supported(dev, EK, EN, 32, 128, GGML_TYPE_Q8_0,
+                             "blk.8.ffn_gate_exps.weight", 4) == !rk76,
+               rk76 ? "MoE: n_tokens=128, M_e=16, 133 MMAC -> CPU (rk3576)"
+                    : "MoE: n_tokens=128, M_e=16, 133 MMAC -> offload (at the token floor)" );
+
+        // THE ROW FLOOR, a tile-geometry requirement. 2-of-32 at gpt-oss's shape gives 255
+        // tokens 15 rows and 124 MMAC, over the token and work floors, so only the row floor
+        // declines it; 256 tokens give 16.
+        CHECK( !moe_supported(dev, EK, EN, 32, 255, GGML_TYPE_Q8_0,
+                              "blk.9.ffn_gate_exps.weight", 2),
+               "MoE: 2-of-32 M_e=15, 124 MMAC  -> CPU (under the row floor)" );
+        CHECK( moe_supported(dev, EK, EN, 32, 256, GGML_TYPE_Q8_0,
+                             "blk.10.ffn_gate_exps.weight", 2) == !rk76,
+               rk76 ? "MoE: 2-of-32 M_e=16, 133 MMAC  -> CPU (rk3576)"
+                    : "MoE: 2-of-32 M_e=16, 133 MMAC  -> offload (at the row floor)" );
+
+        // THE PER-DISPATCH WORK FLOOR, the one a row floor cannot be. Qwen3-30B-A3B's 8-of-128
+        // at its 2048x768 expert GEMM: 256 tokens give 16 rows and 25 MMAC, over the row floor,
+        // and measured 1.05x, under the materiality bar; 319 give 19 rows and 29.9 MMAC; 320
+        // give 20 rows and 31.5 MMAC; 512 give 32 rows and 50 MMAC, measured 1.15x. At the
+        // same 16 rows gpt-oss's 2880x2880 GEMM carries 133 MMAC and is accepted above.
+        const int QK = 2048, QN = 768;                   // Qwen3-30B-A3B's expert GEMM
+        CHECK( !moe_supported(dev, QK, QN, 128, 256, GGML_TYPE_Q8_0,
+                              "blk.11.ffn_gate_exps.weight", 8),
+               "MoE: 8-of-128 M_e=16, 25 MMAC  -> CPU (under the work floor)" );
+        CHECK( !moe_supported(dev, QK, QN, 128, 319, GGML_TYPE_Q8_0,
+                              "blk.12.ffn_gate_exps.weight", 8),
+               "MoE: 8-of-128 M_e=19, 29.9 MMAC -> CPU (under the work floor)" );
+        CHECK( moe_supported(dev, QK, QN, 128, 320, GGML_TYPE_Q8_0,
+                             "blk.13.ffn_gate_exps.weight", 8) == !rk76,
+               rk76 ? "MoE: 8-of-128 M_e=20, 31.5 MMAC -> CPU (rk3576)"
+                    : "MoE: 8-of-128 M_e=20, 31.5 MMAC -> offload (over the work floor)" );
         return fails;
     }
     if (moe[0] == '0') {
@@ -276,6 +323,34 @@ static int moe_child(const char * moe, const char * budget_mb) {
                 : "MoE: F16 experts, src1 F16 declared -> offload (the fp16 route meets it)" );
     CHECK( !moe_supported(dev, EK, EN, NE, NT, GGML_TYPE_F16, "blk.3.ffn_down_exps.weight", 4, 10),
            "MoE: F16 experts, src1 F32 declared -> CPU" );
+    // The extents the handler indexes by, in the mode with no other gate behind them. b's slot
+    // dim may be anything that divides the routed slots, which is ggml_mul_mat_id's own contract.
+    auto moe_edit = [&](int slots, const std::function<void(ggml_tensor *)> & e) {
+        return moe_supported(dev, EK, EN, NE, NT, GGML_TYPE_F16, "blk.4.ffn_down_exps.weight", 4, 0, 0, slots, e);
+    };
+    for (int slots : { 1, 2, 4 }) {
+        char what[96];
+        snprintf(what, sizeof what, "MoE: b with %d of 4 slots        -> %s", slots, rk76 ? "CPU (rk3576)" : "offload (broadcasts)");
+        CHECK( moe_edit(slots, [](ggml_tensor *) {}) == !rk76, what );
+    }
+    CHECK( !moe_edit(1, [](ggml_tensor * d) { d->src[1]->ne[1] = 3; }),
+           "MoE: b's slot dim not dividing the slots -> CPU" );
+    CHECK( !moe_edit(1, [](ggml_tensor * d) { d->src[1]->ne[1] = 0; }),
+           "MoE: b with no slot             -> CPU" );
+    CHECK( !moe_edit(1, [](ggml_tensor * d) { d->src[1]->ne[2] = 128; }),
+           "MoE: b with fewer tokens than ids -> CPU" );
+    CHECK( !moe_edit(1, [](ggml_tensor * d) { d->src[1]->ne[3] = 2; }),
+           "MoE: b with a batch dim         -> CPU" );
+    CHECK( !moe_edit(1, [](ggml_tensor * d) { d->src[2]->ne[2] = 2; }),
+           "MoE: ids with a batch dim       -> CPU" );
+    CHECK( !moe_edit(1, [](ggml_tensor * d) { d->src[0]->ne[2] = 0; }),
+           "MoE: no experts                 -> CPU" );
+    CHECK( !moe_edit(1, [](ggml_tensor * d) { d->ne[0] = 1440; }),
+           "MoE: dst narrower than N        -> CPU" );
+    CHECK( !moe_edit(1, [](ggml_tensor * d) { d->ne[1] = 2; }),
+           "MoE: dst with fewer slots       -> CPU" );
+    CHECK( !moe_edit(1, [](ggml_tensor * d) { d->ne[2] = 128; }),
+           "MoE: dst with fewer tokens      -> CPU" );
     return fails;
 }
 
@@ -288,14 +363,36 @@ static int moe_budget_child(void) {
     ggml_backend_dev_t dev = ggml_backend_reg_dev_get(reg, 0);
     int fails = 0;
     printf("  -- ROCKET_MOE unset (AUTO), ROCKET_MOE_CACHE_MB=1 --\n");
-    // The whole point of the pre-flight: a stack that will not fit is declined OUTRIGHT,
-    // before any ingest, so the experts run on the CPU instead of half-ingesting into the
-    // streamed-remainder loss that partial residency is.
-    // Real expert dimensions, deliberately: a toy 256x256 stack is declined by the
-    // per-dispatch work floor long before the budget is consulted, so the case would pass
-    // while testing nothing about the pre-flight.
+    // A stack the budget cannot hold is never half-ingested. It streams where its experts receive
+    // ROCKET_MOE_STREAM_ROWS rows (default 32), and stays on the CPU below that: 4 of 32 routed
+    // gives 32 rows at 256 tokens and 31 at 255.
+    // Real expert dimensions, deliberately: a toy 256x256 stack is declined by the per-dispatch
+    // work floor long before the budget is consulted, so the case would pass while testing
+    // nothing about the pre-flight.
+    const bool rk76 = rk_is_rk3576();
+    CHECK( !moe_supported(dev, 2880, 2880, 32, 255, GGML_TYPE_Q8_0, "blk.0.ffn_gate_exps.weight"),
+           "MoE: over the RAM budget, M_e=31 -> CPU (under the stream floor)" );
+    CHECK( moe_supported(dev, 2880, 2880, 32, 256, GGML_TYPE_Q8_0, "blk.0.ffn_gate_exps.weight") == !rk76,
+           rk76 ? "MoE: over the RAM budget, M_e=32 -> CPU (rk3576)"
+                : "MoE: over the RAM budget, M_e=32 -> offload (streamed, the same stack)" );
+    CHECK( !moe_supported(dev, 2880, 2880, 32, 255, GGML_TYPE_Q8_0, "blk.0.ffn_gate_exps.weight"),
+           "MoE: and M_e=31 again            -> CPU (the stream half is per micro-batch)" );
+    CHECK( moe_supported(dev, 2880, 2880, 32, 512, GGML_TYPE_Q8_0, "blk.1.ffn_gate_exps.weight") == !rk76,
+           rk76 ? "MoE: over budget, first asked at M_e=64 -> CPU (rk3576)"
+                : "MoE: over budget, first asked at M_e=64 -> offload (streamed)" );
+    return fails;
+}
+
+// ROCKET_MOE_STREAM_ROWS=0 restores the placement that leaves every unreserved stack on the CPU.
+static int moe_budget_nostream_child(void) {
+    setenv("ROCKET_MOE_CACHE_MB", "1", 1);
+    setenv("ROCKET_MOE_STREAM_ROWS", "0", 1);
+    unsetenv("ROCKET_MOE");
+    ggml_backend_dev_t dev = ggml_backend_reg_dev_get(ggml_backend_rocket_reg(), 0);
+    int fails = 0;
+    printf("  -- ROCKET_MOE unset (AUTO), ROCKET_MOE_CACHE_MB=1, ROCKET_MOE_STREAM_ROWS=0 --\n");
     CHECK( !moe_supported(dev, 2880, 2880, 8, 512, GGML_TYPE_Q8_0, "blk.0.ffn_gate_exps.weight"),
-           "MoE: stack over the RAM budget  -> CPU (pre-flight declines, no half-ingest)" );
+           "MoE: stack over the RAM budget  -> CPU (streaming off)" );
     return fails;
 }
 
@@ -317,6 +414,7 @@ static int moe_budget_child(void) {
 static int moe_src_charge_cases(bool all_src) {
     if (all_src) setenv("ROCKET_MOE_CHARGE_ALL_SOURCE", "1", 1);
     else         unsetenv("ROCKET_MOE_CHARGE_ALL_SOURCE");
+    setenv("ROCKET_MOE_STREAM_ROWS", "0", 1);   // count the reserved stacks, not the streamed ones
     unsetenv("ROCKET_MOE");
 
     ggml_backend_reg_t reg = ggml_backend_rocket_reg();
@@ -435,8 +533,9 @@ int main() {
         fails += run_moe_child(prec_int8_child);
         fails += run_moe_child(prec_int4_child);
     }
-    const int K = 256, N = 128, M = 256;   // valid F16/F32 shape (floor = rocket_min_m, default 32)
-    const int Mq = 512;                    // quantized floor = rocket_min_m_quant (default 512)
+    const int K = 256, N = 128, M = 256;   // valid F16/F32 shape (floor = rocket_min_m, default 24)
+    const int Mq = 48;                     // quantized floor = rocket_min_m_quant (default 48 for a weight in a host buffer)
+    const int Mlo = 47;                    // above the F16 floor, below the quantized one
 
     // ACCEPT — the canonical static-weight GEMM we offload (F16, F32, and BF16 weights;
     // a BF16 weight is decoded to fp16 on the streaming/mt path, same as F32).
@@ -466,7 +565,7 @@ int main() {
     // REJECT — a quantized weight below the higher quant floor (but above the F16 floor):
     // the dequant doesn't amortize, so a short quant prefill stays on the CPU even at an M
     // that an F16 weight offloads at. Pins the rocket_min_m_quant > rocket_min_m gap.
-    CHECK( !mm_supported(dev, K, N, M, GGML_TYPE_Q4_K), "Q4_K leaf, M(256)<quant floor   -> CPU" );
+    CHECK( !mm_supported(dev, K, N, Mlo, GGML_TYPE_Q4_K), "Q4_K leaf, M(47)<quant floor    -> CPU" );
     // (A K-quant weight with K not a multiple of its 256-block is rejected by the
     // K%ggml_blck_size guard in supports_op, but ggml itself can't construct such a
     // tensor -- row_size truncates to a transposed-looking layout that aborts in
@@ -496,7 +595,19 @@ int main() {
     // the canonical accepted F16 GEMM above with ONE declaration added, so a decline here is the
     // declaration's. Values: F32 10, BF16 15, F16 20, Q8 30, Q4 40.
     CHECK( !mm_declared(dev, K, N, M, GGML_TYPE_F16, 0, 10), "acc F32 declared   -> CPU (no route writes an fp32 result)" );
-    CHECK( !mm_declared(dev, K, N, M, GGML_TYPE_F16, 0, 15), "acc BF16 declared  -> CPU" );
+    CHECK( !mm_declared(dev, K, N, M, GGML_TYPE_F16, 0, 15), "acc BF16 declared  -> CPU (an F16 weight takes no pre-scale)" );
+    // A quantized weight meets BF16: every route it takes is the dequant->fp16 one under the
+    // power-of-two pre-scale, which bounds each fp16 intermediate by K. NVFP4 is the weight
+    // llama.cpp declares it for. The RK3576 takes no quantized weight at all.
+    CHECK(  mm_declared(dev, K, N, Mq, GGML_TYPE_NVFP4, 0, 15) == !rk76,
+           rk76 ? "NVFP4 leaf, acc BF16 declared -> CPU (no dequant->fp16 on rk3576)"
+                : "NVFP4 leaf, acc BF16 declared -> offload (pre-scaled dequant->fp16)" );
+    CHECK( !mm_declared(dev, K, N, Mq, GGML_TYPE_NVFP4, 0, 10), "NVFP4 leaf, acc F32 declared  -> CPU" );
+    // A scale operand, which llama.cpp attaches to every NVFP4 matmul from a3869501 on: no route
+    // applies it, so the op stays on the CPU.
+    CHECK( !mm_declared(dev, K, N, Mq, GGML_TYPE_NVFP4, 0, 15, 2), "NVFP4 leaf, weight scale operand -> CPU" );
+    CHECK( !mm_declared(dev, K, N, Mq, GGML_TYPE_NVFP4, 0, 15, 3), "NVFP4 leaf, activation scale operand -> CPU" );
+    CHECK( !mm_declared(dev, K, N, Mq, GGML_TYPE_Q8_0,  0, 0,  2), "Q8_0 leaf, weight scale operand -> CPU" );
     CHECK(  mm_declared(dev, K, N, M, GGML_TYPE_F16, 0, 20), "acc F16 declared   -> offload" );
     CHECK( !mm_declared(dev, K, N, M, GGML_TYPE_F16, 3, 10), "src1 F32 declared  -> CPU (the activation is converted)" );
     CHECK( !mm_declared(dev, K, N, M, GGML_TYPE_F16, 3, 15), "src1 BF16 declared -> CPU" );
@@ -537,9 +648,37 @@ int main() {
     CHECK( !fa_supported(dev, HD, 256, NH, 1024, NKVH, GGML_TYPE_F16, 8.0f),
             "FA: ALiBi (max_bias>0)                    -> CPU" );
 
+    // The extents the handler gathers and scatters by, one wrong at a time. Each is an op the
+    // case above accepts with a single field changed, so nothing else can be what declines it.
+    auto fa_edit = [&](const std::function<void(ggml_context *, ggml_tensor *)> & e) {
+        return fa_supported(dev, HD, 256, NH, 1024, NKVH, GGML_TYPE_F16, 0.0f, 0, e);
+    };
+    CHECK( fa_edit([](ggml_context *, ggml_tensor *) {}) == !rk76, "FA: the unedited op" );
+    CHECK( !fa_edit([](ggml_context *, ggml_tensor * d) { d->src[2]->ne[3] = 2; }),
+            "FA: V with a batch dim                    -> CPU" );
+    CHECK( !fa_edit([](ggml_context *, ggml_tensor * d) { d->ne[1] = 4; }),
+            "FA: dst with fewer heads than Q           -> CPU" );
+    CHECK( !fa_edit([](ggml_context *, ggml_tensor * d) { d->ne[2] = 128; }),
+            "FA: dst with fewer tokens than Q          -> CPU" );
+    CHECK( !fa_edit([](ggml_context *, ggml_tensor * d) { d->ne[3] = 2; }),
+            "FA: dst with a batch dim                  -> CPU" );
+    CHECK( !fa_edit([](ggml_context * c, ggml_tensor * d) {
+                d->src[3] = ggml_new_tensor_3d(c, GGML_TYPE_F16, 1024, 256, 8); }),
+            "FA: one mask per head                     -> CPU" );
+    CHECK( !fa_edit([](ggml_context * c, ggml_tensor * d) {
+                d->src[3] = ggml_new_tensor_4d(c, GGML_TYPE_F16, 1024, 256, 1, 2); }),
+            "FA: a batched mask                        -> CPU" );
+    CHECK( !fa_edit([](ggml_context * c, ggml_tensor * d) {
+                d->src[4] = ggml_new_tensor_1d(c, GGML_TYPE_F32, 8); }),
+            "FA: attention sinks (src[4])              -> CPU" );
+    CHECK( !fa_edit([](ggml_context * c, ggml_tensor * d) {
+                d->src[5] = ggml_new_tensor_2d(c, GGML_TYPE_I32, 1024, 1); }),
+            "FA: a K/V row selector (src[5])           -> CPU" );
+
     // MoE routed-expert placement. Each mode is a forked child (see run_moe_child).
     fails += run_moe_child(moe_auto_child);
     fails += run_moe_child(moe_budget_child);
+    fails += run_moe_child(moe_budget_nostream_child);
     fails += run_moe_child(moe_off_child);
     fails += run_moe_child(moe_forced_child);
 

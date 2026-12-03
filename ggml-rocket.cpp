@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: MIT
 // Copyright (C) 2026 The ggml-rocket authors
 /*
  * ggml-rocket.cpp — RK3588 NPU (rocket) ggml backend. ACCEL device modeled on
@@ -50,18 +50,17 @@
 #include <cerrno>
 #include <climits>
 
-// NEON FP16 vectorization of the backend convert kernels. The A76 does the
-// f32<->f16 conversion and the abs/max scan 4 lanes/instr; the scalar kernels were
-// measured instruction-bound (~8.8 ns/elem pack, ~1 GB/s -- far under LPDDR5), so
-// this is real headroom, not a memory wall. Gated on the FP16 *vector* arithmetic
-// feature (RK3588 A76+A55 are armv8.2-a+fp16; CMake passes -march=armv8.2-a+fp16).
-// Scalar fallback below keeps non-ARM dev-box builds (and any core without the
-// feature) correct and compilable.
-// -DROCKET_NO_NEON_CONVERT forces the scalar path (for the arch-flag-vs-SIMD A/B):
-// it keeps -march=armv8.2-a+fp16 (so ggml_fp32_to_fp16 still uses the hardware vcvt,
-// not the software table) but disables the NEON intrinsics. Isolates SIMD width from
-// hardware-vs-software conversion. Default build leaves it undefined.
-#if defined(__ARM_NEON) && defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC) && !defined(ROCKET_NO_NEON_CONVERT)
+// NEON vectorization of the backend convert kernels. The A76 does the f32<->f16
+// conversion and the abs/max scan 4 lanes/instr; the scalar kernels were measured
+// instruction-bound (~8.8 ns/elem pack, ~1 GB/s -- far under LPDDR5), so this is real
+// headroom, not a memory wall. These kernels compute in f32 and only CONVERT to and from
+// f16 (FCVTN / FCVTL), which is base AArch64, so they need no ARMv8.2 fp16 arithmetic and
+// run on the RK3576's A72s as they do on the RK3588's A76s. Keep it that way: a vmulq_f16
+// or vaddq_f16 here would put the baseline back.
+// Scalar fallback below keeps non-ARM dev-box builds correct and compilable.
+// -DROCKET_NO_NEON_CONVERT forces the scalar path, for an A/B. Default build leaves it
+// undefined.
+#if defined(__aarch64__) && defined(__ARM_NEON) && !defined(ROCKET_NO_NEON_CONVERT)
 #include <arm_neon.h>
 #define ROCKET_NEON_FP16 1
 #pragma message("rocket: NEON FP16 convert kernels ENABLED")
@@ -99,7 +98,15 @@ extern "C" {
 // weight name (rocket_weight_key) — NOT src0->data, which sched reuses across distinct
 // weights (keying on the address would serve a stale weight for the wrong tensor; see the
 // wcache member and rocket_weight_key).
-struct rocket_weight_entry { rocket_weights * w; int M, K, N; size_t bytes; };
+//
+// `pow2` is the power-of-two pre-scale the resident fp16 copy was packed under: it holds the
+// weight times 2^-pow2, and the unpack multiplies 2^pow2 back in. `prescaled` says the copy was
+// built under rocket_weight_to_fp16_pow2, which an op declaring an accumulator below F16 needs;
+// a copy built without it is 0 and false, and such an op re-packs it.
+struct rocket_weight_entry {
+    rocket_weights * w; int M, K, N; size_t bytes;
+    int pow2 = 0; bool prescaled = false;
+};
 
 // One resident rotated-int8 weight: the per-channel-quantized (and, when
 // Hadamard is on, pre-rotated) int8 weight + its per-channel scales. Built once
@@ -238,8 +245,9 @@ struct rocket_bf16_weight {
 // the dequant term alone. As a user knob it is dominated by ROCKET_QUANT_RESIDENT, which
 // holds the same fp16 footprint AND removes the per-call pack and upload as well.
 struct rocket_dq_weight {
-    std::vector<ggml_fp16_t> B16;  // [N*K] dequantized fp16
+    std::vector<ggml_fp16_t> B16;  // [N*K] dequantized fp16, times 2^-pow2
     int N, K; size_t bytes;
+    int pow2 = 0; bool prescaled = false;   // as in rocket_weight_entry
 };
 
 // One RESIDENT natively-quantized MoE expert weight: the expert's [N,K] GGUF-quant
@@ -306,13 +314,44 @@ static inline void rk_breaker_note(rk_breaker & b, int rc, const char * route) {
                 route, b.fails, rc, b.skip);
 }
 
+// A route's last converted activation: its codes and scales, and the key they are valid for.
+// rk_int_act (RK3588 int8 and int4) and rk76_act (RK3576) fill and read act_memo; rk_fp16_act
+// fills and reads a16_memo, whose converted rows are scratch_A16 rather than `q`.
+// src == nullptr means empty. The integer routes are separate opt-ins, and `form` keeps their
+// keys apart all the same.
+enum rk_act_form { RK_ACT_INT8, RK_ACT_INT4, RK_ACT_RK3576_TENSOR, RK_ACT_RK3576_ROW, RK_ACT_FP16 };
+struct rk_act_memo {
+    const ggml_tensor * src   = nullptr;   // the activation tensor the codes were made from
+    const void *        data  = nullptr;   // its data pointer then
+    uint64_t            epoch = 0;         // the graph_compute call they belong to
+    rk_act_form         form  = RK_ACT_INT8;
+    int64_t             M = 0, K = 0;
+    int64_t             K0 = 0;            // first column (the RK3576 K-split; 0 elsewhere)
+    int                 Mp = 0;
+    int                 group = 0;         // K-group of the group-wise int4 form; 0 = per row
+    bool                had = false;       // rotated
+    std::vector<int8_t> q;                 // [Mp,K]; pad rows zero
+    std::vector<float>  s;                 // [Mp] or [Mp*nG]; pad entries 1
+
+    bool holds(const rk_act_memo & k) const {
+        return src && src == k.src && data == k.data && epoch == k.epoch && form == k.form
+            && M == k.M && K == k.K && K0 == k.K0 && Mp == k.Mp && group == k.group && had == k.had;
+    }
+};
+
+// The fixed int8 weight budget ROCKET_INT8_CACHE_MB had before its auto default, and the floor
+// the auto budget never goes below: 4096 MB.
+#define RK_INT8_BUDGET_BASE ((size_t)4096 << 20)
+
 struct ggml_backend_rocket_context {
     // One breaker per device route (see rk_breaker).
     rk_breaker brk_stream;    // rocket_matmul_fp16_stream / _stream_fused
     rk_breaker brk_mt;        // rocket_matmul_fp16_mt, the per-call fp16 path
     rk_breaker brk_f16res;    // rocket_matmul_fp16_prepacked, single and fused-resident
     rk_breaker brk_i8;        // resident int8: dense W8A8 and the MoE experts
+    rk_breaker brk_i8_once;   // one-shot int8
     rk_breaker brk_i4;        // resident int4
+    rk_breaker brk_i4_once;   // one-shot int4
     rk_breaker brk_rk76;      // the RK3576 W8A8 route
     rk_breaker brk_bf16;      // the bf16 datapath
     rk_breaker brk_fa;        // FLASH_ATTN_EXT on the NPU
@@ -350,17 +389,25 @@ struct ggml_backend_rocket_context {
     // The fp16 dense family -- prepacked, streaming, streaming-fused, resident-fused:
     std::vector<ggml_fp16_t> scratch_B16;    // [N,K] transient weight dequant (streaming)
     std::vector<ggml_fp16_t> scratch_C16;    // [Mp, N or sum N] fp16 output
-    std::vector<ggml_fp16_t> scratch_A16;    // [Mp,K] packed activation; PAD ROWS must be cleared
+    std::vector<ggml_fp16_t> scratch_A16;    // [Mp,K] packed activation; PAD ROWS must be cleared.
+                                             // Written only through rk_fp16_act, whose memo names
+                                             // the activation it holds (a16_memo)
     std::vector<float>       scratch_scales; // [M] per-row activation scale
-    // The integer family -- one-shot and resident int8, one-shot and resident int4, RK3576:
-    std::vector<int8_t>      scratch_qA;     // [Mp,K] quantized activation; PAD ROWS must be cleared
-    std::vector<float>       scratch_ascale; // [Mp] per-tensor or per-row activation scale
-    std::vector<float>       scratch_rot;    // [K] or [M,K] rotation workspace (Hadamard)
+    // The integer family -- one-shot and resident int8, one-shot and resident int4, RK3576.
+    // Their codes and scales are act_memo's, below:
+    std::vector<float>       scratch_rot;    // [chunks,K] or [M,K] rotation workspace (Hadamard)
     std::vector<int32_t>     scratch_C32;    // [Mp,N] int32 accumulator readback (RK3588)
     std::vector<float>       scratch_Cf;     // [Mp,N] f32 readback (int4 group-wise)
     std::vector<int8_t>      scratch_C8;     // [M,N] int8 readback (RK3576)
     std::vector<float>       scratch_dqf;    // [N] per-column dequant factors (RK3576)
     std::vector<ggml_fp16_t> rk76_prof_h16;  // [M,Kc] ROCKET_RK3576_PROF_CVT16's conversion target
+    // An integer route's activation, held for the rest of one graph_compute call so the
+    // projections that share an input convert it once (rk_int_act, rk76_act). graph_epoch counts
+    // the calls; graph_compute bumps it on entry, which retires the memo of the previous one.
+    // a16_memo is the fp16 family's: its key, and the rows' unfolded scales in `s`.
+    rk_act_memo act_memo;
+    rk_act_memo a16_memo;
+    uint64_t    graph_epoch = 0;
     // Keyed on the STABLE logical weight name, NOT src0->data. ggml-backend-sched
     // copies our weights into a small POOLED buffer (the model's mmapped weights
     // live in a buffer our supports_buft rejects), and it REUSES those slots across
@@ -397,6 +444,11 @@ struct ggml_backend_rocket_context {
     // the not-yet-faulted GGUF pages as free); the byte budget alone can over-commit a model
     // that does not fit ~2x. The board has no swap, so an over-commit is a hard kill.
     size_t resident_floor_bytes = 0;
+    // Set under ROCKET_QUANT_RESIDENT=auto: the floor also holds the model's mapped GGUF
+    // (rk_resident_floor). The buffers counted so far and their bytes follow.
+    bool   resident_holds_source = false;
+    std::unordered_set<const void *> resident_src_bufs;
+    size_t resident_src_bytes = 0;
 
     // Outcome of the fp16 residency admission above, reported at teardown. The BUDGET is
     // visible from the init line; the OUTCOME is not, and without it a run whose cache filled
@@ -432,11 +484,17 @@ struct ggml_backend_rocket_context {
     int  int8_fd       = -1;
     bool int8_failed   = false;
     // Resident rotated-int8 weight cache (keyed on stable weight name, like wcache).
-    // Budget ROCKET_INT8_CACHE_MB (default 4GB; 0 = unlimited). Over budget -> that
-    // weight re-quantizes per call. Host vectors, freed with the context.
+    // Budget ROCKET_INT8_CACHE_MB (default auto, never below RK_INT8_BUDGET_BASE; 0 =
+    // unlimited; see ggml_backend_rocket_init). Over budget -> that weight runs on the fp16
+    // path. Host vectors, freed with the context.
     std::unordered_map<std::string, rocket_int8_weight> int8_wcache;
     size_t int8_resident_bytes = 0;
-    size_t int8_cache_budget   = (size_t)4096 << 20;
+    size_t int8_cache_budget   = RK_INT8_BUDGET_BASE;
+    // The auto budget's runtime guard: past RK_INT8_BUDGET_BASE, a new int8 weight is admitted
+    // only while MemAvailable stays above this reserve (0 = no guard: a fixed budget, or auto
+    // that did not grow). int8_floor_hit latches the first refusal, so the rest stream.
+    size_t int8_floor_bytes    = 0;
+    bool   int8_floor_hit      = false;
 
     // RK3576 W8A8 path, selected by the DETECTED PART (rocket_hw_current()) rather than
     // by an env knob, because the RK3588 int8 entry writes int32 with no output requant
@@ -593,9 +651,9 @@ struct ggml_backend_rocket_context {
     // routes every expert gate/up/down GEMM through GGML_OP_MUL_MAT_ID; the handler
     // buckets (slot,token) rows by expert id, runs each expert's [M_e,K]x[N,K]^T on the
     // NPU (resident int8 codes on the native-quant route; a streamed expert is dequantized
-    // to fp16 like the dense path and fanned across worker fds via rocket_matmul_fp16_mt),
-    // and scatters the rows back. All buffers grow-only (high-water
-    // mark), fully overwritten before read, so reuse is bit-identical to a fresh
+    // to fp16 like the dense path and fanned across the streaming context's worker fds),
+    // and scatters the rows back. All buffers grow-only (rk_scratch),
+    // fully overwritten before read, so reuse is bit-identical to a fresh
     // allocation. Only touched by graph_compute (serial per backend).
     std::vector<float>       moe_Af32;    // gathered [M_e,K] f32 activations (per expert)
     std::vector<ggml_fp16_t> moe_A16;     // packed [Mp_e,K] fp16 activations
@@ -765,6 +823,30 @@ static inline void rk_f16_mark_resident(ggml_backend_rocket_context * ctx, const
 static inline void rk_f16_mark_evicted(ggml_backend_rocket_context * ctx, long n) {
     ctx->f16_n_resident -= n;            // a shape drift re-packs; without this it counts twice
 }
+// The MemAvailable floor at which a residency admission stops, for a weight about to be made
+// resident. MemAvailable reports page cache as free, and the GGUF is mapped, so a floor of the
+// reserve alone lets the resident copies evict it. CPU decode reads the whole file on every token,
+// and a file that no longer fits the cache is read from storage each time: after an `auto` prefill
+// of Gemma-4-12B Q8_0 (a 12 GiB file on a 31 GiB board, 94% of its weights resident) decode pulled
+// 156 MB/s off the NVMe and 24 tokens had not finished in 48 minutes, against 1.76 t/s streamed and
+// 1.68 t/s at this floor. Prefill starves too once the part of the file that still streams no longer
+// fits: Qwen3.6-27B Q4_K_M ran at 0.45x the streamed default on the reserve alone (42% resident) and
+// at 1.07x here (23%) [HW sweep 2026-11-30, RK1]. So under ROCKET_QUANT_RESIDENT=auto the floor is
+// at least the mapped weight buffers seen so far and RK_RESIDENT_SRC_HEADROOM, which covers what the
+// process still allocates after the admission stops (1.3 GB measured). A buffer that is not a
+// mapping is already out of MemAvailable.
+#define RK_RESIDENT_SRC_HEADROOM ((size_t)2 << 30)
+static size_t rk_resident_floor(ggml_backend_rocket_context * ctx, const ggml_tensor * src0) {
+    if (!ctx->resident_holds_source || !src0 || !ggml_is_quantized(src0->type))
+        return ctx->resident_floor_bytes;
+    ggml_backend_buffer_t buf = src0->view_src ? src0->view_src->buffer : src0->buffer;
+    if (buf && strcmp(ggml_backend_buffer_name(buf), "CPU_Mapped") == 0
+            && ctx->resident_src_bufs.insert(buf).second)
+        ctx->resident_src_bytes += ggml_backend_buffer_get_size(buf);
+    const size_t held = ctx->resident_src_bytes ? ctx->resident_src_bytes + RK_RESIDENT_SRC_HEADROOM : 0;
+    return held > ctx->resident_floor_bytes ? held : ctx->resident_floor_bytes;
+}
+
 // First non-per-call decline wins: the later ones are its consequences (the latch makes every
 // subsequent weight decline for the same reason), so the first is the one that names the fix.
 static inline void rk_f16_stop(ggml_backend_rocket_context * ctx, const char * fmt, ...) {
@@ -776,6 +858,30 @@ static inline void rk_f16_stop(ggml_backend_rocket_context * ctx, const char * f
     va_end(ap);
     ctx->f16_stop_why.append(buf);       // empty here; not operator=, see glibc_compat.c
     ctx->f16_stop_resident = ctx->resident_bytes;
+}
+
+static size_t rocket_meminfo_bytes(const char * field);   // defined below (init); read here and in build_resident
+// Whether an int8 cache already holding `held` bytes may take a new weight of `est` bytes: the
+// one admission rule of the three int8 caches (the RK3588 one-shot and resident routes, the
+// RK3576 route), each of which charges its own bytes against int8_cache_budget. Past
+// RK_INT8_BUDGET_BASE an auto budget also needs MemAvailable above int8_floor_bytes, read only
+// while a weight is being admitted and latched on the first refusal, because the budget was
+// sized from MemAvailable at init and the KV cache, the activations and any other route's
+// resident weights are allocated after it.
+static bool rk_int8_budget_admits(ggml_backend_rocket_context * ctx, size_t held, size_t est) {
+    if (ctx->int8_cache_budget != 0 && held + est > ctx->int8_cache_budget) return false;
+    if (ctx->int8_floor_bytes && held + est > RK_INT8_BUDGET_BASE) {
+        if (ctx->int8_floor_hit) return false;
+        const size_t avail = rocket_meminfo_bytes("MemAvailable");
+        if (avail && avail < ctx->int8_floor_bytes) {
+            ctx->int8_floor_hit = true;
+            ROCKET_LOGI("[rocket] int8 weight budget: MemAvailable %zuMB fell below the %zuMB "
+                        "reserve at %zuMB held; the remaining weights run on the fp16 path\n",
+                        avail >> 20, ctx->int8_floor_bytes >> 20, held >> 20);
+            return false;
+        }
+    }
+    return true;
 }
 
 // The three knobs each integer route reads from BOTH its one-shot and its resident entry.
@@ -821,22 +927,29 @@ static inline int rocket_pad_m(int M) { return (M + 3) & ~3; }
 // The K*N cancels out of the leading term, so M* is nearly MODEL-INDEPENDENT -- the
 // packB you pay scales with the same K*N as the compute you gain. What remains is the
 // dispatch term, which does NOT scale with K*N and so weighs more when the weights are
-// small: a small model crosses LATER, though today the drift is a few rows. Measured [HW sweep,
-// RK1 at 600 MHz, F16, warm t/s NPU/CPU, governor performance, llama.cpp a7fb71f, llama-bench -r 3,
-// two passes within 0.04; the CPU arm is the faster of 4 threads on the A76s and 8 on all cores]:
+// small: a small model crosses LATER, though today the drift is a few rows. Measured [HW sweep
+// 2026-11-21, RK1 at 927.5 MHz (the 900 MHz request), boot loader programs SPLL, F16, warm t/s
+// NPU/CPU, governor performance, llama.cpp b11539, llama-bench -r 3, two passes within 1%; the NPU
+// arm pinned to the A76s at -t 4, the CPU arm the faster of that and 8 threads on all cores]:
 //
-//              pp16   pp32   pp48   pp64   pp96   pp128     M*
-//     0.8B     0.75   1.20   1.53   1.71   1.86   1.96      ~25
-//     3B       0.78   1.40   2.03   2.51   3.26   3.68      ~22
-//     8B       0.77   1.46   2.21   2.75   3.54   3.90      ~21
+//              pp12   pp16   pp20   pp24   pp32   pp64   pp128     M*
+//     0.8B     0.75   0.89   1.05   1.15   1.35   1.87   2.34      ~19
+//     3B       0.84   1.00   1.25   1.44   1.79   2.64   3.77      ~16
+//     8B       0.77   0.98   1.07   1.28   1.63   2.91   4.24      ~17
 //
-// Default 32: above every measured crossover, so NO model regresses below the CPU, and the
-// 32..127 wins (1.2-3.9x) are taken. whisper.cpp is unchanged by it: whisper-small F16 on a 176 s
-// clip ran 0.995-1.006x the old floor of 128 over three passes, transcript byte-identical (its
-// beam-5 decode steps sit at 5 rows; its prompt passes of 64-127 rows now offload and tie). A CTC
-// or transducer encoder's 2.6-10 s utterance now offloads too: uncontended it gains, and beside
-// another process on the same cores it wants OMP_WAIT_POLICY=PASSIVE. Quantized weights and MoE
-// experts have their own (higher) floors, so this governs the F16/BF16 dense path alone.
+// Most of the move from the June crossovers (21-25 rows) is the backend build, not the clock or
+// the boot loader: the June build on the same board crosses at ~19 on the 3B.
+//
+// Default 24: above every measured crossover by at least 5 rows, so NO model regresses below the
+// CPU, and the 24..127 wins (1.15-4.2x) are taken. The boot-loader fix and the 816 -> 927.5 MHz
+// clock together moved the June build 1.04-1.08x at these rows, so a board behind a boot loader
+// that leaves SPLL unprogrammed keeps a margin at 24 [expected; measured on the 3B only].
+// whisper.cpp is unchanged by it: whisper-small F16 on a 176 s clip ran 0.995-1.006x the older
+// floor of 128 over three passes, transcript byte-identical (its beam-5 decode steps sit at 5
+// rows; its prompt passes of 64-127 rows offload and tie). A CTC or transducer encoder's
+// 2.6-10 s utterance offloads too: uncontended it gains, and beside another process on the same
+// cores it wants OMP_WAIT_POLICY=PASSIVE. Quantized weights and MoE experts have their own
+// (higher) floors, so this governs the F16/BF16 dense path alone.
 //
 // A floor of 4 (the old default) is a TRAP for hosts whose *decode* is batched:
 // whisper.cpp defaults to beam search with beam_size=5 and batches all active decoders
@@ -851,28 +964,37 @@ static int rocket_min_m(void) {
     static const int m = [] {
         // Set-empty is UNSET (rocket_knob_int): atoi("")==0 would clamp to the floor 4 and
         // silently re-arm the beam/small-M offload trap the default exists to prevent.
-        const int x = rocket_knob_int("ROCKET_MIN_M", 32);
+        const int x = rocket_knob_int("ROCKET_MIN_M", 24);
         return x < 4 ? 4 : x;
     }();
     return m;
 }
 
-// Quantized (GGUF) weights always take the per-call dequant->fp16 path, whose
-// dequant is a fixed per-microbatch cost. Below a few hundred rows it doesn't
-// amortize and the offload loses to the CPU -- measured crossover ~360 rows on
-// 9B/27B Q4_K (NPU pp384 6.6 vs CPU 6.2 t/s; pp256 4.8 < 6.2 t/s). So quantized
-// MUL_MATs use a higher floor than the F16 rocket_min_m(): default 512 = the
-// default micro-batch, so full ubatches still offload (clearly winning, >=1.33x)
-// while shorter prefills stay on the CPU. Tunable via ROCKET_MIN_M_QUANT; never
-// below rocket_min_m(). (Native int4/int8 modes re-quantize F16 weights, not
-// ggml_is_quantized ones, so this gate covers the dequant path alone.)
-static int rocket_min_m_quant(void) {
-    static const int m = [] {
-        const int x = rocket_knob_int("ROCKET_MIN_M_QUANT", 512);
-        const int base = rocket_min_m();
-        return x < base ? base : x;
-    }();
-    return m;
+// Quantized (GGUF) weights take the per-call dequant->fp16 path unless they are resident
+// (ROCKET_QUANT_RESIDENT), and the dequant is a fixed cost a micro-batch, so they cross later
+// than F16. What the floor weighs is this process's two choices for one op, and the CPU's half
+// depends on where the weight lives:
+//
+//   in a host buffer (llama.cpp with its repack off, which the offload needs): the CPU kernel is
+//   the un-repacked one. The offload crosses it at 24-28 rows on every model measured and runs
+//   1.42-1.82x it at 48, the default.
+//   in a CPU_REPACK buffer whose original bytes the host registered: the CPU kernel is the
+//   repacked one. The crossover is 45-81 rows, and at 96, the default, the offload runs
+//   1.13-1.79x it.
+//
+// The models: Qwen3.5-0.8B, Llama-3.2-3B, Phi-4-mini, Ministral-3-8B, Qwen3.5-9B and (repacked
+// only) Qwen3.6-27B Q4_K_M, and Llama-3.2-3B Q8_0; streamed, one micro-batch of M rows, 4 pinned
+// threads, the repacked baseline the faster of 4 pinned and 8 unpinned [HW sweep 2026-11-29, RK1,
+// SPLL programmed, llama.cpp b11539]. What the floor costs a prompt is its last micro-batch: 700
+// tokens of Llama-3.2-3B Q4_K_M (512 rows and a tail of 188) prefill at 77.4 t/s, where the former
+// default of 256 ran the tail on the CPU for 37.3. ROCKET_MIN_M_QUANT sets both floors; neither
+// goes below rocket_min_m(). Native int4/int8 modes re-quantize F16 weights, not ggml_is_quantized
+// ones, so this gate covers the dequant path alone.
+static int rocket_min_m_quant(bool repacked) {
+    static const int set = rocket_knob_int("ROCKET_MIN_M_QUANT", -1);
+    const int x = set >= 0 ? set : repacked ? 96 : 48;
+    const int base = rocket_min_m();
+    return x < base ? base : x;
 }
 
 // MUL_MAT_ID (MoE routed-expert FFN) offload. THREE states, because the route's two
@@ -885,8 +1007,9 @@ static int rocket_min_m_quant(void) {
 //                        the first ingest. That route runs the expert GEMMs as resident
 //                        int8 with no host dequant, and on gpt-oss-20b it is 1.71x the CPU
 //                        at pp512 and 2.11x at pp2048 [HW sweep 2026-08-27, 600 MHz, two
-//                        passes]. A stack that does not qualify is simply left on the CPU,
-//                        so the default is bounded below by CPU-only behaviour at any budget.
+//                        passes]. A quantized stack the budget cannot hold streams where its
+//                        experts receive rocket_moe_stream_rows() rows. Any other stack that does
+//                        not qualify is left on the CPU.
 //   ROCKET_MOE=1      -> FORCED. Claim every MUL_MAT_ID the handler can compute, including
 //                        the ones AUTO declines: an F16/F32/BF16 expert stack (no host
 //                        dequant to delete, so nothing to gain) and a stack too large for
@@ -902,13 +1025,12 @@ static int rocket_min_m_quant(void) {
 //                        what an unset knob selects.
 //   ROCKET_MOE=0      -> OFF. Experts stay on the CPU whatever the shape.
 //
-// The fp16 streaming route is what made this opt-in in the first place: each expert weight
-// is dequantized to fp16 on the host EVERY micro-batch, and MoE has ~n_expert times more
-// distinct weights per layer than a dense model, each amortized over only
-// M_e ~= n_tokens*n_expert_used/n_expert rows -- so the dequant + dispatch dominates, where
-// the CPU's fused quantized kernel pays no dequant at all. Measured gpt-oss-20b (MXFP4)
-// pp2048 on that route: NPU 5.33 vs CPU 12.56 t/s = 0.42x [HW sweep, 600 MHz]. AUTO does
-// not take it; the native-quant route below is what replaced it.
+// The fp16 streaming route is what made this opt-in in the first place: each expert weight is
+// dequantized to fp16 on the host EVERY micro-batch, and MoE has ~n_expert times more distinct
+// weights per layer than a dense model, each amortized over only M_e ~= n_tokens*n_expert_used/
+// n_expert rows. It ran at 0.25-0.82x the CPU until the conversion moved to NEON lanes and the
+// GEMMs onto the persistent streaming context; today it wins from the row count above, so AUTO
+// takes it for what the native-quant route below cannot hold.
 enum rocket_moe_mode_e { ROCKET_MOE_OFF = 0, ROCKET_MOE_AUTO = 1, ROCKET_MOE_FORCED = 2 };
 static int rocket_moe_mode(void) {
     static const int v = [] {
@@ -922,12 +1044,17 @@ static int rocket_moe_mode(void) {
 
 // Minimum n_tokens (the micro-batch's token count) for a MUL_MAT_ID op to offload at all,
 // in every ROCKET_MOE state. A MoE op's per-expert row count is M_e ~= n_tokens * n_expert_used /
-// n_expert, so n_tokens is the direct handle on the per-expert GEMM size; the default
-// 512 keeps decode and tiny ubatches on the CPU. Tunable via ROCKET_MOE_MIN_TOKENS;
-// never below rocket_min_m().
+// n_expert, so n_tokens is a handle on the per-expert GEMM size, but not the one AUTO places on:
+// the row and work floors in supports_op do that per architecture. What this floor decides is
+// WHEN THE ONE-TIME EXPERT INGEST IS PAID, because the first micro-batch the gate admits is the one
+// that ingests. The default, 128, lets a 128-511 token prompt use the NPU and so charges that
+// prompt the ingest: 14-26 s on DeepSeek-V2-Lite, gpt-oss-20b and Qwen3-30B-A3B [HW sweep
+// 2026-11-24, RK1, SPLL programmed]. ROCKET_MOE_MIN_TOKENS=512 keeps the ingest off short first
+// prompts, at the cost of running them, and every -ub under 512, with the experts on the CPU.
+// Decode (n_tokens 1) stays on the CPU either way. Never below rocket_min_m().
 static int rocket_moe_min_tokens(void) {
     static const int m = [] {
-        const int x = rocket_knob_int("ROCKET_MOE_MIN_TOKENS", 512);
+        const int x = rocket_knob_int("ROCKET_MOE_MIN_TOKENS", 128);
         const int base = rocket_min_m();
         return x < base ? base : x;
     }();
@@ -957,7 +1084,7 @@ static int rocket_moe_group_env(void) {
 }
 
 // ROCKET_MOE_M_BUCKET: the FLOOR of the bucket ladder the ragged per-expert row count is rounded
-// up onto (default 64 rows). See rocket_moe_bucket_m for why bucketing is mandatory rather than a
+// up onto (default 16 rows). See rocket_moe_bucket_m for why bucketing is mandatory rather than a
 // tuning knob, and for the ladder itself. Rounded up to a power of two: the ladder puts its
 // intermediate rung at 1.5x each power, so a power-of-two floor is what keeps every rung on the
 // M%4 rule of librocketnpu's resident int8 planner (a library rule; the silicon computes any M).
@@ -966,13 +1093,41 @@ static int rocket_moe_group_env(void) {
 // time, so an uncached getenv would sit on a path the scheduler walks every micro-batch.
 static int rocket_moe_m_bucket_env(void) {
     static const int p = [] () -> int {
-        int g = rocket_knob_int("ROCKET_MOE_M_BUCKET", 64);
+        int g = rocket_knob_int("ROCKET_MOE_M_BUCKET", 16);
         if (g < 4) g = 4;
         int q = 4;
         while (q < g && q < (1 << 20)) q <<= 1;
         return q;
     }();
     return p;
+}
+
+// ROCKET_MOE_STREAM_ROWS: the fewest rows an expert must receive (M_e) before AUTO claims a stack
+// the residency budget cannot hold and streams it -- dequantizes each expert to fp16 once a
+// micro-batch and runs the GEMM on the NPU. 0 leaves such a stack on the CPU at any row count.
+// What a streamed expert pays is its dequant and its weight pack, both proportional to K*N and
+// independent of the rows, so the floor is a row count, where a resident expert's floor is the
+// work its dispatch carries (ROCKET_MOE_MIN_WORK). Against the CPU, every expert streamed and
+// none resident [HW sweep 2026-11-29, RK1, SPLL programmed, llama.cpp b11539, repack off]:
+//
+//     M_e     DeepSeek-V2-Lite   gpt-oss-20b   Qwen3-30B-A3B
+//      12          0.63x
+//      16                           0.96x
+//      24          0.97x
+//      32                           1.64x          1.20x
+//      48          1.45x
+//      64                           2.48x
+//     128                                          1.55x
+//     192/256      1.42x            3.71x
+//
+// The crossing is between 16 and 24 rows on gpt-oss, between 24 and 32 on DeepSeek and under 32 on
+// Qwen3, where it is not bracketed, so 32 is above all three. With about a third of the experts
+// resident, streaming the rest over leaving it on the CPU reads, under the default placement, 1.62x
+// at 32 rows and 2.13x at 64 on gpt-oss and 1.13x at 32 and 1.37x at 48 on DeepSeek; on
+// Qwen3-30B-A3B, whose 80 of 144 stacks are what the RAM holds, 1.14x at 32 and 1.28x at 128.
+static int rocket_moe_stream_rows(void) {
+    static const int v = [] { const int x = rocket_knob_int("ROCKET_MOE_STREAM_ROWS", 32); return x < 0 ? 0 : x; }();
+    return v;
 }
 
 // ROCKET_MOE_MIN_WORK: the least work ONE expert dispatch must carry, in mega-MACs
@@ -984,7 +1139,7 @@ static int rocket_moe_m_bucket_env(void) {
 // Cached like the rest -- the gate reads it per MoE node per graph split.
 static int rocket_moe_min_work_mmac(void) {
     static const int w = [] () -> int {
-        int v = rocket_knob_int("ROCKET_MOE_MIN_WORK", 340);
+        int v = rocket_knob_int("ROCKET_MOE_MIN_WORK", 30);
         if (v < 0) v = 0;                    // 0 disables the floor
         return v;
     }();
@@ -1086,29 +1241,24 @@ static int rocket_flash_attn_min_kv(void) {
     static const int kv = [] { const int x = rocket_knob_int("ROCKET_FLASH_ATTN_MIN_KV", 1024); return x < 1 ? 1 : x; }();
     return kv;
 }
-// ROCKET_FLASH_ATTN_UNMASKED=1 admits FLASH_ATTN_EXT ops that carry no mask (encoder
-// self-attention). Off by default: measured at parity on CPU core-seconds and +36% on the
-// encode wall for whisper small (d=64, T=n_kv=1500), see the gate in supports_op.
+// ROCKET_FLASH_ATTN_UNMASKED (default 1) admits FLASH_ATTN_EXT ops that carry no mask (encoder
+// self-attention, and a decoder's cross-attention); 0 declines them. See the gate in supports_op.
 static bool rocket_flash_attn_unmasked(void) {
-    static const int v = rocket_knob_int("ROCKET_FLASH_ATTN_UNMASKED", 0);
+    static const int v = rocket_knob_int("ROCKET_FLASH_ATTN_UNMASKED", 1);
     return v > 0;
 }
-// ROCKET_FA_THREADS: worker count for the FLASH_ATTN_EXT handler's HOST gather and scatter.
-// 1 (the default) keeps the serial walks byte for byte. Those five walks -- the Q convert,
-// the K copy, the V transpose, the mask copy and the output scatter -- run on the dispatch
-// thread while the ggml scheduler waits, so the interval they occupy is wall and not
-// core-seconds: 5.44 s of a 97.8 s pinned prefill (gather 3.46, scatter 1.98) on gemma4-12b
-// F16 at pp2048 [HW readout 2026-09-03, ROCKET_FA_TIMING=1]. Threading them is therefore
-// capped at 5.6% x (1 - 1/k) of the wall with no exchange rate imported. The gain is now
-// MEASURED at k=4: 1.0389x of the pinned prefill wall, with G_k = 5.80 / 3.17 / 1.87 s at
-// 1 / 2 / 4 workers, and G_k = A/k + B fits a fixed residue of 0.55 s -- so four workers take
-// 89% of what any number would [HW sweep 2026-09-07, three arms x three passes, rotated]. The
-// default stays the serial path because the gain is one shape and one unit, and because
-// whether the split is bit-identical is open (see ROCKET_FA_CHECKSUM below). The value is
-// clamped to the shared dequant pool's worker count, since that pool is what runs the
-// chunks and a request above its size buys nothing.
+// ROCKET_FA_THREADS: worker count for the FLASH_ATTN_EXT handler's HOST gather and scatter, default
+// 4, clamped to the shared dequant pool's worker count (the pool runs the chunks, so a request above
+// its size buys nothing). The walks -- the Q convert, the K copy, the V transpose, the mask copy and
+// the output scatter -- run on the dispatch thread while the ggml scheduler waits, so what they take
+// is wall. Four workers against one is 1.015-1.032x of an F16 prefill on Llama-3.2-3B at pp4096 (five
+// rotated pairs) and 1.003-1.029x on Gemma-4-12B at pp2048 (five pairs), above 1 in all ten, and
+// halves the walks (1.74 -> 0.87 s a Gemma prefill) [HW sweep 2026-11-29, RK1, SPLL programmed]. A
+// chunk writes a disjoint range of rows and computes what the serial walk computes: the test suite
+// holds the row converters bit-identical at every chunk count on the host. 1 is the serial walk,
+// byte for byte, with no pool touched.
 static int rocket_fa_threads(void) {
-    static const int v = [] { const int x = rocket_knob_int("ROCKET_FA_THREADS", 1); return x < 1 ? 1 : x; }();
+    static const int v = [] { const int x = rocket_knob_int("ROCKET_FA_THREADS", 4); return x < 1 ? 1 : x; }();
     return v;
 }
 // ROCKET_FA_QSCALE (default 1): fold the op's scale into Q as the handler converts Q to fp16,
@@ -1134,7 +1284,7 @@ static bool rocket_flash_attn_no_ctx(void) {
 }
 
 // The backend-side host kernels below
-// (rocket_pack_activations f32->fp16, rocket_unpack_output(_seg) fp16->f32*scale, and the
+// (rocket_pack_activations f32->fp16, rocket_unpack_output fp16->f32*scale, and the
 // streaming weight_dequant bf16/quant->fp16) are NOT covered by the driver's
 // ROCKET_MM_PROFILE (which times only the driver: packA/packB/wait/read). This sizes those
 // host costs separately. The weight_dequant bucket matters most: the per-microbatch
@@ -1167,7 +1317,7 @@ static double rocket_now_ms(void) {
     return (double)ts.tv_sec * 1e3 + (double)ts.tv_nsec * 1e-6;
 }
 static struct { double pack_ms, unpack_ms, dequant_ms, pack_elems, unpack_elems, dequant_elems;
-                long pack_calls, unpack_calls, dequant_calls; } g_convprof;
+                long pack_calls, unpack_calls, dequant_calls, pack_reused; } g_convprof;
 static int g_convprof_armed = 0;
 // The profiler dumps below (this one, i8prof, moeprof, moecos) go out on the rocket_log
 // channel, NOT GGML_LOG_*. They are measurement lines, and the tool they have to survive is
@@ -1177,10 +1327,10 @@ static int g_convprof_armed = 0;
 // "nothing to report".
 static void rocket_convprof_dump(void) {
     ROCKET_LOGI(
-        "ROCKET convert total(ms): pack_act=%.0f (%ld calls, %.0fM elems) "
+        "ROCKET convert total(ms): pack_act=%.0f (%ld calls, %ld reused, %.0fM elems) "
         "weight_dequant=%.0f (%ld calls, %.0fM elems) "
         "unpack_out=%.0f (%ld calls, %.0fM elems)\n",
-        g_convprof.pack_ms,    g_convprof.pack_calls,    g_convprof.pack_elems    / 1e6,
+        g_convprof.pack_ms,    g_convprof.pack_calls,    g_convprof.pack_reused, g_convprof.pack_elems / 1e6,
         g_convprof.dequant_ms, g_convprof.dequant_calls, g_convprof.dequant_elems / 1e6,
         g_convprof.unpack_ms,  g_convprof.unpack_calls,  g_convprof.unpack_elems  / 1e6);
 }
@@ -1216,7 +1366,7 @@ static int g_fatiming_armed = 0;
 static void rocket_fatiming_dump(void) {
     double tot = g_fatiming.gather_ms + g_fatiming.compute_ms + g_fatiming.scatter_ms;
     if (tot <= 0) return;
-    GGML_LOG_INFO(
+    ROCKET_LOGI(   // the rocket channel, as the other profiler dumps: llama-bench silences ggml's
         "ROCKET FA total(ms): gather=%.0f (%.0f%%) compute=%.0f (%.0f%%) scatter=%.0f (%.0f%%) "
         "over %ld ops, n_kv [%d..%d]\n",
         g_fatiming.gather_ms,  100.0 * g_fatiming.gather_ms  / tot,
@@ -1365,7 +1515,10 @@ static int rocket_fadump_open_dir(const char * dir) {
 }
 // ROCKET_FA_DUMP_OP: the offloaded-op index to dump, or -1.
 static long rocket_fadump_op(void) {
-    static const long v = [] { const char * e = getenv("ROCKET_FA_DUMP_OP"); return e ? atol(e) : -1L; }();
+    static const long v = [] {
+        const char * e = getenv("ROCKET_FA_DUMP_OP");
+        return (e && *e) ? atol(e) : -1L;         // an empty value is unset, not op 0
+    }();
     return v;
 }
 static void rocket_facheck_add(const void * data, size_t nbytes, int n_tokens, int n_head, int n_kv) {
@@ -1392,6 +1545,25 @@ static void rocket_fatiming_add(double gather_ms, double compute_ms, double scat
     if (n_kv > g_fatiming.max_kv) g_fatiming.max_kv = n_kv;
 }
 
+// Row fan-out for the per-call host converts: the fp16 route's activation scaling and output
+// unscaling (below), and the integer routes' activation quant, its rotation, the int32 dequant
+// and the group-wise int4 quant. Each of them computes a row from that row alone, so splitting
+// the rows over threads is bit-identical to the serial loop at any chunk count. They run on
+// the graph_compute thread before or after a device call, with the NPU idle and the big cores
+// free, so a serial loop here is prefill wall one for one.
+//
+// rk_rows_chunks(rows) is the chunk count to use: 1 (inline, on the calling thread) below
+// RK_ROWS_FANOUT_MIN rows, under ROCKET_CONVERT_THREADS=1, or with a one-worker pool;
+// otherwise the persistent big-core pool's width (rocket_dequant_pool, defined below with the
+// dequant that first needed it), or ROCKET_CONVERT_THREADS if that is smaller. rk_rows_fanout(nc, rows,
+// job) runs job(chunk, r0, r1) once per non-empty chunk and returns after all of them; chunk
+// is in [0, nc), so a caller can index per-chunk state with it. No caller of these runs
+// inside a pool job, so run() cannot nest.
+static constexpr int64_t RK_ROWS_FANOUT_MIN = 64;
+static int  rk_rows_chunks(int64_t rows);
+static void rk_rows_fanout(int nc, int64_t rows,
+                           const std::function<void(int, int64_t, int64_t)> & job);
+
 // ===========================================================================
 // Activation packing, fp16 scaling, and output unpacking
 // ===========================================================================
@@ -1409,38 +1581,100 @@ static void rocket_fatiming_add(double gather_ms, double compute_ms, double scat
 // matters more as prefill length grows. scales[] must hold M floats; the caller
 // leaves any pad rows beyond M zero (value-initialized). Weights are left as is
 // (bounded; the outlier problem is activations, per the quant findings).
-static void rocket_pack_activations(const float * src, ggml_fp16_t * dst,
-                                    int64_t M, int64_t K, float * scales) {
+//
+// Row converters between f32 and the two 16-bit float types, lanes where the part has them
+// (FCVTN / FCVTL, base AArch64) and ggml's own scalar converters in the tails and elsewhere.
+// Bit-identical to ggml's per-element functions on every value that is not a NaN: both round
+// to nearest even, overflow to inf past 65519 and keep fp16 subnormals. A NaN stays a NaN,
+// whose payload the two need not share.
+static inline void rk_f16_to_f32_row(const ggml_fp16_t * s, float * d, int64_t n) {
+    int64_t k = 0;
+#ifdef ROCKET_NEON_FP16
+    const __fp16 * sh = (const __fp16 *)s;
+    for (; k + 8 <= n; k += 8) {
+        const float16x8_t v = vld1q_f16(sh + k);
+        vst1q_f32(d + k,     vcvt_f32_f16(vget_low_f16(v)));
+        vst1q_f32(d + k + 4, vcvt_high_f32_f16(v));
+    }
+#endif
+    for (; k < n; k++) d[k] = ggml_fp16_to_fp32(s[k]);
+}
+static inline void rk_f32_to_f16_row(const float * s, ggml_fp16_t * d, int64_t n) {
+    int64_t k = 0;
+#ifdef ROCKET_NEON_FP16
+    __fp16 * dh = (__fp16 *)d;
+    for (; k + 8 <= n; k += 8)
+        vst1q_f16(dh + k, vcvt_high_f16_f32(vcvt_f16_f32(vld1q_f32(s + k)), vld1q_f32(s + k + 4)));
+#endif
+    for (; k < n; k++) d[k] = ggml_fp32_to_fp16(s[k]);
+}
+static inline void rk_bf16_to_f16_row(const ggml_bf16_t * s, ggml_fp16_t * d, int64_t n) {
+    int64_t k = 0;
+#ifdef ROCKET_NEON_FP16
+    const uint16_t * su = (const uint16_t *)s;      // bf16 is the top half of the f32 it stands for
+    __fp16 * dh = (__fp16 *)d;
+    for (; k + 8 <= n; k += 8) {
+        const uint16x8_t v = vld1q_u16(su + k);
+        const float32x4_t lo = vreinterpretq_f32_u32(vshll_n_u16(vget_low_u16(v), 16));
+        const float32x4_t hi = vreinterpretq_f32_u32(vshll_high_n_u16(v, 16));
+        vst1q_f16(dh + k, vcvt_high_f16_f32(vcvt_f16_f32(lo), hi));
+    }
+#endif
+    for (; k < n; k++) d[k] = ggml_fp32_to_fp16(ggml_bf16_to_fp32(s[k]));
+}
+// K values of an F32, F16 or BF16 row as f32: the source itself when it already is, else
+// decoded into `tmp`. The three types the integer routes quantize weights from.
+static inline const float * rk_float_row(const void * src, ggml_type t, int64_t off, int64_t K, float * tmp) {
+    switch (t) {
+        case GGML_TYPE_F16:  rk_f16_to_f32_row((const ggml_fp16_t *)src + off, tmp, K);      return tmp;
+        case GGML_TYPE_BF16: ggml_bf16_to_fp32_row((const ggml_bf16_t *)src + off, tmp, K);  return tmp;
+        default:             return (const float *)src + off;
+    }
+}
+
+// One row: returns the row's scale and writes its K fp16 values.
+static inline float rk_pack_act_row(const float * row, ggml_fp16_t * d, int64_t K) {
+    int64_t k = 0;
+    float amax = 0.0f;
+#ifdef ROCKET_NEON_FP16
+    // Pass 1: row max-abs, 4 lanes/instr.
+    float32x4_t vmax = vdupq_n_f32(0.0f);
+    for (; k + 4 <= K; k += 4) vmax = vmaxq_f32(vmax, vabsq_f32(vld1q_f32(row + k)));
+    amax = vmaxvq_f32(vmax);
+#endif
+    for (; k < K; k++) { const float v = fabsf(row[k]); if (v > amax) amax = v; }
+    const float s   = (amax > 0.0f) ? amax : 1.0f;
+    const float inv = 1.0f / s;
+    k = 0;
+#ifdef ROCKET_NEON_FP16
+    // Pass 2: scale by 1/s and convert f32->f16, 4 lanes/instr. ggml_fp16_t is a
+    // 16-bit IEEE half; __fp16 store writes the same bit pattern (RNE, matching
+    // ggml_fp32_to_fp16's hardware path).
+    const float32x4_t vinv = vdupq_n_f32(inv);
+    __fp16 * dh = (__fp16 *)d;
+    for (; k + 4 <= K; k += 4)
+        vst1_f16(dh + k, vcvt_f16_f32(vmulq_f32(vld1q_f32(row + k), vinv)));
+#endif
+    for (; k < K; k++) d[k] = ggml_fp32_to_fp16(row[k] * inv);
+    return s;
+}
+// The whole [M,K] activation, its rows fanned out over the big-core pool (rk_rows_fanout).
+// Row m is read at row(m), so rows the caller has not gathered are packed from where they are.
+template <typename Row>
+static void rocket_pack_activations_rows(const Row & row, ggml_fp16_t * dst, int64_t M, int64_t K,
+                                         float * scales, int chunks) {
     const bool prof = rocket_convprof_on();
     const double t0 = prof ? rocket_now_ms() : 0.0;
-    for (int64_t m = 0; m < M; m++) {
-        const float * row = src + m * K;
-        int64_t k = 0;
-        float amax = 0.0f;
-#ifdef ROCKET_NEON_FP16
-        // Pass 1: row max-abs, 4 lanes/instr.
-        float32x4_t vmax = vdupq_n_f32(0.0f);
-        for (; k + 4 <= K; k += 4) vmax = vmaxq_f32(vmax, vabsq_f32(vld1q_f32(row + k)));
-        amax = vmaxvq_f32(vmax);
-#endif
-        for (; k < K; k++) { const float v = fabsf(row[k]); if (v > amax) amax = v; }
-        const float s   = (amax > 0.0f) ? amax : 1.0f;
-        const float inv = 1.0f / s;
-        ggml_fp16_t * d = dst + m * K;
-        k = 0;
-#ifdef ROCKET_NEON_FP16
-        // Pass 2: scale by 1/s and convert f32->f16, 4 lanes/instr. ggml_fp16_t is a
-        // 16-bit IEEE half; __fp16 store writes the same bit pattern (RNE, matching
-        // ggml_fp32_to_fp16's hardware path).
-        const float32x4_t vinv = vdupq_n_f32(inv);
-        __fp16 * dh = (__fp16 *)d;
-        for (; k + 4 <= K; k += 4)
-            vst1_f16(dh + k, vcvt_f16_f32(vmulq_f32(vld1q_f32(row + k), vinv)));
-#endif
-        for (; k < K; k++) d[k] = ggml_fp32_to_fp16(row[k] * inv);
-        scales[m] = s;
-    }
+    rk_rows_fanout(chunks, M, [&](int, int64_t m0, int64_t m1) {
+        for (int64_t m = m0; m < m1; m++)
+            scales[m] = rk_pack_act_row(row(m), dst + m * K, K);
+    });
     if (prof) rocket_convprof_add(rocket_now_ms() - t0, (double)M * K, false);
+}
+static void rocket_pack_activations(const float * src, ggml_fp16_t * dst,
+                                    int64_t M, int64_t K, float * scales) {
+    rocket_pack_activations_rows([&](int64_t m) { return src + m * K; }, dst, M, K, scales,
+                                 rk_rows_chunks(M));
 }
 
 // rocket_pack_activations into REUSED [Mp,K] scratch, with the pad rows cleared.
@@ -1460,9 +1694,9 @@ static ggml_fp16_t * rocket_pack_activations_scratch(std::vector<ggml_fp16_t> & 
 }
 
 // Inverse of the per-row scale, one row: fp16 -> F32 multiplied back by the row's scale.
-// Every unpack in this file is this loop -- the whole-tile one, the fused matmul's column
-// slice, and the MoE handler's scatter into permuted destination rows. They differ only in
-// how they compute `src` and `dst` per row, so the kernel is written once.
+// Every unpack in this file is this loop -- the per-call mt path's whole tile and the MoE
+// handler's scatter into permuted destination rows. The other fp16 routes have the driver write
+// the scaled f32 itself (rocket_f32_dst), by the same expression.
 static inline void rk_unpack_row(const ggml_fp16_t * src, float * dst, int64_t N, float s) {
     int64_t n = 0;
 #ifdef ROCKET_NEON_FP16
@@ -1474,27 +1708,16 @@ static inline void rk_unpack_row(const ggml_fp16_t * src, float * dst, int64_t N
     for (; n < N; n++) dst[n] = ggml_fp16_to_fp32(src[n]) * s;
 }
 
-// The whole [M,N] tile: src/dst each hold M*N (N contiguous).
+// The whole [M,N] tile: src/dst each hold M*N (N contiguous). Rows fan out like the pack's.
 static void rocket_unpack_output(const ggml_fp16_t * src, float * dst,
                                  int64_t M, int64_t N, const float * scales) {
     const bool prof = rocket_convprof_on();
     const double t0 = prof ? rocket_now_ms() : 0.0;
-    for (int64_t m = 0; m < M; m++)
-        rk_unpack_row(src + m * N, dst + m * N, N, scales[m]);
+    rk_rows_fanout(rk_rows_chunks(M), M, [&](int, int64_t m0, int64_t m1) {
+        for (int64_t m = m0; m < m1; m++)
+            rk_unpack_row(src + m * N, dst + m * N, N, scales[m]);
+    });
     if (prof) rocket_convprof_add(rocket_now_ms() - t0, (double)M * N, true);
-}
-
-// The column slice [col0, col0+Ni) of a wider [M, src_stride] fp16 buffer (a fused matmul's
-// combined-N output) into a contiguous [M, Ni] destination. The per-row scale is shared
-// across the fused group (same activation A), so scales[] indexes the same rows.
-static void rocket_unpack_output_seg(const ggml_fp16_t * src, int64_t src_stride,
-                                     int64_t col0, float * dst,
-                                     int64_t M, int64_t Ni, const float * scales) {
-    const bool prof = rocket_convprof_on();
-    const double t0 = prof ? rocket_now_ms() : 0.0;
-    for (int64_t m = 0; m < M; m++)
-        rk_unpack_row(src + m * src_stride + col0, dst + m * Ni, Ni, scales[m]);
-    if (prof) rocket_convprof_add(rocket_now_ms() - t0, (double)M * Ni, true);
 }
 
 // Integer convert profiler: split the int8 AND int4 paths' CPU-side cost into
@@ -1504,15 +1727,25 @@ static void rocket_unpack_output_seg(const ggml_fp16_t * src, int64_t src_stride
 // widths: they are separate opt-in routes and never run in the same process. Same
 // ROCKET_MM_PROFILE knob, so graph_compute is serialized while it accumulates
 // (rocket_diag_serialize); own exit line.
-static struct { double act_rot, act_q, wt_rot, wt_q, dq;
-                long act_calls, wt_calls, dq_calls; } g_i8prof;
+//
+// The activation rows fan out over the big-core pool (rk_rows_fanout), so act_rotate and
+// act_quant SUM the chunks' intervals: core time, equal to the caller's time only when a
+// call runs serially. act_wall is the calling thread's elapsed time over the whole
+// activation convert, which is the part of it on the prefill's critical path. dequant is
+// also the calling thread's elapsed time. wt_rotate and wt_quant sum their chunks like the
+// activation's pair. act_reused counts the calls served by the
+// activation memo (rk_int8_act), which convert nothing and are not in `act` calls.
+static struct { double act_rot, act_q, act_wall, wt_rot, wt_q, dq;
+                long act_calls, act_reused, wt_calls, dq_calls; } g_i8prof;
 static int g_i8prof_armed = 0;
 static void rocket_i8prof_dump(void) {
     ROCKET_LOGI(
         "ROCKET integer convert total(ms): act_rotate=%.0f act_quant=%.0f "
-        "wt_rotate=%.0f wt_quant=%.0f dequant=%.0f  (act %ld, wt %ld, dq %ld calls)\n",
+        "wt_rotate=%.0f wt_quant=%.0f dequant=%.0f  (act %ld, wt %ld, dq %ld calls)  "
+        "act_wall=%.0f act_reused=%ld\n",
         g_i8prof.act_rot, g_i8prof.act_q, g_i8prof.wt_rot, g_i8prof.wt_q, g_i8prof.dq,
-        g_i8prof.act_calls, g_i8prof.wt_calls, g_i8prof.dq_calls);
+        g_i8prof.act_calls, g_i8prof.wt_calls, g_i8prof.dq_calls,
+        g_i8prof.act_wall, g_i8prof.act_reused);
 }
 static inline void rocket_i8prof_arm(void) {
     if (!g_i8prof_armed) { atexit(rocket_i8prof_dump); g_i8prof_armed = 1; }
@@ -1689,49 +1922,56 @@ template <int QMAX>
 static void rk_quant_act(const float * src, int8_t * dst,
                          int64_t M, int64_t K, float * a_scale) {
     const bool prof = rocket_convprof_on();
-    const double t0 = prof ? rocket_now_ms() : 0.0;
-    for (int64_t m = 0; m < M; m++)
-        a_scale[m] = rk_quant_row<QMAX>(src + m * K, dst + m * K, K);
-    if (prof) { rocket_i8prof_arm(); g_i8prof.act_q += rocket_now_ms() - t0; g_i8prof.act_calls++; }
+    const double w0 = prof ? rocket_now_ms() : 0.0;
+    const int nc = rk_rows_chunks(M);
+    std::vector<double> qt(prof ? (size_t)nc : 0, 0.0);
+    rk_rows_fanout(nc, M, [&](int c, int64_t m0, int64_t m1) {
+        const double t0 = prof ? rocket_now_ms() : 0.0;
+        for (int64_t m = m0; m < m1; m++)
+            a_scale[m] = rk_quant_row<QMAX>(src + m * K, dst + m * K, K);
+        if (prof) qt[c] = rocket_now_ms() - t0;
+    });
+    if (prof) {
+        rocket_i8prof_arm();
+        for (double t : qt) g_i8prof.act_q += t;
+        g_i8prof.act_wall += rocket_now_ms() - w0;
+        g_i8prof.act_calls++;
+    }
 }
 
-// B[N,K] (f16 or f32) -> int [N,K] + per-channel scale b_scale[n] (= amax_row/QMAX).
+// B[N,K] (F32, F16 or BF16) -> int [N,K] + per-channel scale b_scale[n] (= amax_row/QMAX).
+//
+// A weight is quantized once and cached, so this is first-prefill latency: rows fan out over
+// the big-core pool (rk_rows_fanout) like the activation's, each decoded once into its chunk's
+// K floats unless it already is f32. Bit-identical to a serial row loop.
 template <int QMAX>
-static void rk_quant_wt(const void * src, bool f16, int8_t * dst,
+static void rk_quant_wt(const void * src, ggml_type t, int8_t * dst,
                         int64_t N, int64_t K, float * b_scale) {
     const bool prof = rocket_convprof_on();
-    const double t0 = prof ? rocket_now_ms() : 0.0;
-    for (int64_t n = 0; n < N; n++) {
-        if (!f16) {   // f32 source: the lane kernels read it in place
-            b_scale[n] = rk_quant_row<QMAX>((const float *)src + n * K, dst + n * K, K);
-            continue;
-        }
-        // f16 source: every element is decoded, so the lane kernels have nothing to read
-        // and the scalar form stands. (The rotated siblings below decode into scratch
-        // first, which is why they go through the lanes on both source types.)
-        const ggml_fp16_t * brow16 = (const ggml_fp16_t *)src + n * K;
-        float amax = 0.0f;
-        for (int64_t k = 0; k < K; k++) {
-            const float v = fabsf(ggml_fp16_to_fp32(brow16[k]));
-            if (v > amax) amax = v;
-        }
-        const float s   = (amax > 0.0f) ? amax / (float)QMAX : 1.0f;
-        const float inv = 1.0f / s;
-        int8_t * d = dst + n * K;
-        for (int64_t k = 0; k < K; k++)
-            d[k] = rk_q_scalar<QMAX>(ggml_fp16_to_fp32(brow16[k]), inv);
-        b_scale[n] = s;
+    const int nc = rk_rows_chunks(N);
+    std::vector<float>  tmp(t == GGML_TYPE_F32 ? 0 : (size_t)nc * K);
+    std::vector<double> qt(prof ? (size_t)nc : 0, 0.0);
+    rk_rows_fanout(nc, N, [&](int c, int64_t n0, int64_t n1) {
+        const double t0 = prof ? rocket_now_ms() : 0.0;
+        for (int64_t n = n0; n < n1; n++)
+            b_scale[n] = rk_quant_row<QMAX>(
+                rk_float_row(src, t, n * K, K, tmp.data() + (size_t)c * K), dst + n * K, K);
+        if (prof) qt[c] = rocket_now_ms() - t0;
+    });
+    if (prof) {
+        rocket_i8prof_arm();
+        for (double v : qt) g_i8prof.wt_q += v;
+        g_i8prof.wt_calls++;
     }
-    if (prof) { rocket_i8prof_arm(); g_i8prof.wt_q += rocket_now_ms() - t0; g_i8prof.wt_calls++; }
 }
 
 static inline void rocket_quant_act_int8(const float * src, int8_t * dst,
                                          int64_t M, int64_t K, float * a_scale) {
     rk_quant_act<127>(src, dst, M, K, a_scale);
 }
-static inline void rocket_quant_wt_int8(const void * src, bool f16, int8_t * dst,
+static inline void rocket_quant_wt_int8(const void * src, ggml_type t, int8_t * dst,
                                         int64_t N, int64_t K, float * b_scale) {
-    rk_quant_wt<127>(src, f16, dst, N, K, b_scale);
+    rk_quant_wt<127>(src, t, dst, N, K, b_scale);
 }
 
 // int32 C[M,N] -> f32 dst, applying both scales: dst[m,n] = C[m,n]*a_scale[m]*b_scale[n].
@@ -1739,24 +1979,28 @@ static inline void rocket_quant_wt_int8(const void * src, bool f16, int8_t * dst
 // The lane form keeps the scalar's association -- ((float)v * as) * b_scale[n], two separate
 // multiplies in that order -- so it is bit-identical, not merely close. There is no add for
 // -ffp-contract to fold either side into, which is what makes that claim hold.
+// Rows fan out like the activation quant's (rk_rows_fanout): each output row reads its own
+// accumulator row and scale, so any split is bit-identical to the serial loop.
 static void rocket_dequant_int8(const int32_t * src, float * dst,
                                 int64_t M, int64_t N,
                                 const float * a_scale, const float * b_scale) {
     const bool prof = rocket_convprof_on();
     const double t0 = prof ? rocket_now_ms() : 0.0;
-    for (int64_t m = 0; m < M; m++) {
-        const float as = a_scale[m];
-        const int32_t * srow = src + m * N;
-        float * drow = dst + m * N;
-        int64_t n = 0;
+    rk_rows_fanout(rk_rows_chunks(M), M, [&](int, int64_t m0, int64_t m1) {
+        for (int64_t m = m0; m < m1; m++) {
+            const float as = a_scale[m];
+            const int32_t * srow = src + m * N;
+            float * drow = dst + m * N;
+            int64_t n = 0;
 #ifdef ROCKET_NEON_F32
-        const float32x4_t vas = vdupq_n_f32(as);
-        for (; n + 4 <= N; n += 4)
-            vst1q_f32(drow + n, vmulq_f32(vmulq_f32(vcvtq_f32_s32(vld1q_s32(srow + n)), vas),
-                                          vld1q_f32(b_scale + n)));
+            const float32x4_t vas = vdupq_n_f32(as);
+            for (; n + 4 <= N; n += 4)
+                vst1q_f32(drow + n, vmulq_f32(vmulq_f32(vcvtq_f32_s32(vld1q_s32(srow + n)), vas),
+                                              vld1q_f32(b_scale + n)));
 #endif
-        for (; n < N; n++) drow[n] = (float)srow[n] * as * b_scale[n];
-    }
+            for (; n < N; n++) drow[n] = (float)srow[n] * as * b_scale[n];
+        }
+    });
     if (prof) { rocket_i8prof_arm(); g_i8prof.dq += rocket_now_ms() - t0; g_i8prof.dq_calls++; }
 }
 
@@ -1801,7 +2045,24 @@ static bool rk_hadamard_ok(int K) {
     return rk_ispow2(K) || (K % 60 == 0 && rk_ispow2(K/60) && K/60 <= 4096);
 }
 static void rk_fwht(float *v, int n) {
-    for (int len = 1; len < n; len <<= 1)
+    int len0 = 1;
+#ifdef ROCKET_NEON_F32
+    // The first two stages pair neighbours and neighbours-but-one, so both run inside one
+    // register: each output is the same one addition or subtraction as the scalar stage's.
+    if (n >= 4) {
+        for (int i = 0; i < n; i += 4) {
+            const float32x4_t x = vld1q_f32(v + i);                             // a b c d
+            const float32x4_t e = vtrn1q_f32(x, x), o = vtrn2q_f32(x, x);       // a a c c / b b d d
+            const float32x4_t y = vtrn1q_f32(vaddq_f32(e, o), vsubq_f32(e, o)); // a+b a-b c+d c-d
+            const float32x4_t lo = vcombine_f32(vget_low_f32(y),  vget_low_f32(y));
+            const float32x4_t hi = vcombine_f32(vget_high_f32(y), vget_high_f32(y));
+            vst1q_f32(v + i, vcombine_f32(vget_low_f32(vaddq_f32(lo, hi)),
+                                          vget_low_f32(vsubq_f32(lo, hi))));
+        }
+        len0 = 4;
+    }
+#endif
+    for (int len = len0; len < n; len <<= 1)
         for (int i = 0; i < n; i += len << 1) {
             int j = i;
 #ifdef ROCKET_NEON_F32
@@ -1817,12 +2078,66 @@ static void rk_fwht(float *v, int n) {
             for (; j < i + len; j++) { float a = v[j], b = v[j+len]; v[j] = a + b; v[j+len] = a - b; }
         }
 }
+#ifdef ROCKET_NEON_F32
+// The H_60 matvec of one 60-float block, in place. Eight outputs (then four) at a time, each
+// accumulated over k = 0..56 in steps of 4 and reduced by vaddvq exactly as a one-output loop
+// would, so the result is bit-identical to it; the interleave only gives the core eight
+// independent FMA chains where one output at a time leaves it waiting on one.
+static inline void rk_h60_block(float *blk) {
+    float32x4_t b[15];
+    for (int k = 0; k < 15; k++) b[k] = vld1q_f32(blk + 4 * k);
+    float out[60];
+    int o = 0;
+    for (; o + 8 <= 60; o += 8) {
+        float32x4_t a0 = vdupq_n_f32(0.0f), a1 = a0, a2 = a0, a3 = a0, a4 = a0, a5 = a0, a6 = a0, a7 = a0;
+        for (int k = 0; k < 15; k++) {
+            a0 = vfmaq_f32(a0, vld1q_f32(g_H60[o + 0] + 4 * k), b[k]);
+            a1 = vfmaq_f32(a1, vld1q_f32(g_H60[o + 1] + 4 * k), b[k]);
+            a2 = vfmaq_f32(a2, vld1q_f32(g_H60[o + 2] + 4 * k), b[k]);
+            a3 = vfmaq_f32(a3, vld1q_f32(g_H60[o + 3] + 4 * k), b[k]);
+            a4 = vfmaq_f32(a4, vld1q_f32(g_H60[o + 4] + 4 * k), b[k]);
+            a5 = vfmaq_f32(a5, vld1q_f32(g_H60[o + 5] + 4 * k), b[k]);
+            a6 = vfmaq_f32(a6, vld1q_f32(g_H60[o + 6] + 4 * k), b[k]);
+            a7 = vfmaq_f32(a7, vld1q_f32(g_H60[o + 7] + 4 * k), b[k]);
+        }
+        out[o + 0] = vaddvq_f32(a0); out[o + 1] = vaddvq_f32(a1);
+        out[o + 2] = vaddvq_f32(a2); out[o + 3] = vaddvq_f32(a3);
+        out[o + 4] = vaddvq_f32(a4); out[o + 5] = vaddvq_f32(a5);
+        out[o + 6] = vaddvq_f32(a6); out[o + 7] = vaddvq_f32(a7);
+    }
+    for (; o < 60; o += 4) {                          // 60 = 7*8 + 4
+        float32x4_t a0 = vdupq_n_f32(0.0f), a1 = a0, a2 = a0, a3 = a0;
+        for (int k = 0; k < 15; k++) {
+            a0 = vfmaq_f32(a0, vld1q_f32(g_H60[o + 0] + 4 * k), b[k]);
+            a1 = vfmaq_f32(a1, vld1q_f32(g_H60[o + 1] + 4 * k), b[k]);
+            a2 = vfmaq_f32(a2, vld1q_f32(g_H60[o + 2] + 4 * k), b[k]);
+            a3 = vfmaq_f32(a3, vld1q_f32(g_H60[o + 3] + 4 * k), b[k]);
+        }
+        out[o + 0] = vaddvq_f32(a0); out[o + 1] = vaddvq_f32(a1);
+        out[o + 2] = vaddvq_f32(a2); out[o + 3] = vaddvq_f32(a3);
+    }
+    memcpy(blk, out, sizeof out);
+}
+// The FWHT across the B2 blocks, every lane at once: each butterfly adds and subtracts two
+// whole 60-float blocks. Per lane it is the same additions in the same order as a gathered
+// per-lane FWHT, so it is bit-identical to one, without the strided gather and scatter.
+static inline void rk_fwht_blocks60(float *row, int B2) {
+    for (int len = 1; len < B2; len <<= 1)
+        for (int i = 0; i < B2; i += len << 1)
+            for (int j = i; j < i + len; j++) {
+                float *x = row + j * 60, *y = row + (j + len) * 60;
+                for (int l = 0; l < 60; l += 4) {
+                    const float32x4_t a = vld1q_f32(x + l), c = vld1q_f32(y + l);
+                    vst1q_f32(x + l, vaddq_f32(a, c));
+                    vst1q_f32(y + l, vsubq_f32(a, c));
+                }
+            }
+}
+#endif
 // Rotate row[0..K) in place by H_K/sqrt(K). Caller guarantees rk_hadamard_ok(K).
-// The H_60 block matvec, the FWHT, and the final scale are NEON-vectorized
-// (fp32) under ROCKET_NEON_F32; the scalar fallback (below each #ifdef) is bit-for-bit
-// the original. The H_60 entries are +/-1 floats, so the per-output dot is a plain
-// fmla-reduction over 60 (=15*4) lanes. (gather/scatter of the cross-block columns
-// stays scalar -- it's the smaller cost; the H_60 matvec is the FFN-K monster.)
+// The FWHT, the H_60 blocks, the FWHT across blocks and the final scale are NEON-vectorized
+// (fp32) under ROCKET_NEON_F32; the scalar fallback is bit-for-bit the original. The H_60
+// entries are +/-1 floats, so each output is a plain fmla-reduction over 60 (=15*4) lanes.
 // Returns 0, or <0 if K exceeds the col[] bound (rk_hadamard_ok guarantees it does
 // not on the offload path; the check degrades to the caller's CPU fallback instead
 // of GGML_ASSERT-aborting the host process from inside a loadable .so).
@@ -1833,19 +2148,16 @@ static int rk_hadamard_rotate(float *row, int K) {
     } else {
         const int B2 = K / 60;                       // power of 2, <= 256 for Gemma
         if (B2 > 4096) return -1;                     // col[] bound; rk_hadamard_ok guarantees it
+#ifdef ROCKET_NEON_F32
+        for (int b = 0; b < B2; b++) rk_h60_block(row + b * 60);
+        rk_fwht_blocks60(row, B2);
+#else
         float col[4096];                             // B2 lanes; ample for K up to 245760
         for (int b = 0; b < B2; b++) {               // H_60 within each 60-block
             float *blk = row + b*60, out[60];
             for (int o = 0; o < 60; o++) {
                 const float *h = g_H60[o];
-#ifdef ROCKET_NEON_F32
-                float32x4_t acc = vdupq_n_f32(0.0f);
-                for (int k = 0; k < 60; k += 4)      // 60 = 15*4, exact
-                    acc = vfmaq_f32(acc, vld1q_f32(h + k), vld1q_f32(blk + k));
-                out[o] = vaddvq_f32(acc);
-#else
                 float s = 0; for (int k = 0; k < 60; k++) s += h[k]*blk[k]; out[o] = s;
-#endif
             }
             for (int o = 0; o < 60; o++) blk[o] = out[o];
         }
@@ -1854,6 +2166,7 @@ static int rk_hadamard_rotate(float *row, int K) {
             rk_fwht(col, B2);
             for (int b = 0; b < B2; b++) row[b*60 + lane] = col[b];
         }
+#endif
     }
     int k = 0;
 #ifdef ROCKET_NEON_F32
@@ -1897,24 +2210,45 @@ static int rk_hadamard_rotate_blocks(float *row, int K) {
     return 0;
 }
 
-// Hadamard variants of the quant kernels: rotate each row into `tmp` (K floats,
-// caller-owned, reused) then quantize. Same per-row / per-channel symmetric quant.
+// Hadamard variants of the quant kernels: rotate each row in a K-float scratch, then
+// quantize. Same per-row / per-channel symmetric quant.
 // Return 0, or <0 if a row's K exceeds the rotation bound (caller -> CPU fallback).
+//
+// The activation form runs on every call, so its rows fan out over the big-core pool
+// (rk_rows_fanout). Chunk c rotates in its own K floats of `rot`, the caller's grow-only
+// scratch, so a steady prefill allocates nothing here. The H_60 table is built before the
+// fan-out, so no worker waits on its once-flag. Each row's rotation and quantization read that
+// row alone, so the codes and scales are bit-identical to the serial loop's.
 template <int QMAX>
-static int rk_quant_act_had(const float * src, int8_t * dst,
-                            int64_t M, int64_t K, float * a_scale, float * tmp) {
+static int rk_quant_act_had(const float * src, int8_t * dst, int64_t M, int64_t K,
+                            float * a_scale, std::vector<float> & rot_scratch) {
     const bool prof = rocket_convprof_on();
-    double rot = 0, qt = 0, t0 = 0;
-    for (int64_t m = 0; m < M; m++) {
-        const float * row = src + m * K;
-        if (prof) t0 = rocket_now_ms();
-        for (int64_t k = 0; k < K; k++) tmp[k] = row[k];
-        if (rk_hadamard_rotate(tmp, (int)K) < 0) return -1;
-        if (prof) { rot += rocket_now_ms() - t0; t0 = rocket_now_ms(); }
-        a_scale[m] = rk_quant_row<QMAX>(tmp, dst + m * K, K);
-        if (prof) qt += rocket_now_ms() - t0;
+    const double w0 = prof ? rocket_now_ms() : 0.0;
+    if (!rk_ispow2((int)K)) rk_build_H60();
+    const int nc = rk_rows_chunks(M);
+    float * tmp = rk_scratch(rot_scratch, (size_t)nc * K);
+    std::vector<double> rot(prof ? (size_t)nc : 0, 0.0), qt(prof ? (size_t)nc : 0, 0.0);
+    std::atomic<bool> failed(false);
+    rk_rows_fanout(nc, M, [&](int c, int64_t m0, int64_t m1) {
+        float * t = tmp + (size_t)c * K;
+        double t0 = 0;
+        for (int64_t m = m0; m < m1 && !failed.load(std::memory_order_relaxed); m++) {
+            const float * row = src + m * K;
+            if (prof) t0 = rocket_now_ms();
+            for (int64_t k = 0; k < K; k++) t[k] = row[k];
+            if (rk_hadamard_rotate(t, (int)K) < 0) { failed.store(true, std::memory_order_relaxed); return; }
+            if (prof) { rot[c] += rocket_now_ms() - t0; t0 = rocket_now_ms(); }
+            a_scale[m] = rk_quant_row<QMAX>(t, dst + m * K, K);
+            if (prof) qt[c] += rocket_now_ms() - t0;
+        }
+    });
+    if (failed.load()) return -1;
+    if (prof) {
+        rocket_i8prof_arm();
+        for (int c = 0; c < nc; c++) { g_i8prof.act_rot += rot[c]; g_i8prof.act_q += qt[c]; }
+        g_i8prof.act_wall += rocket_now_ms() - w0;
+        g_i8prof.act_calls++;
     }
-    if (prof) { rocket_i8prof_arm(); g_i8prof.act_rot += rot; g_i8prof.act_q += qt; g_i8prof.act_calls++; }
     return 0;
 }
 // `blocks` selects the block-diagonal construction for a K the two exact ones do not
@@ -1923,36 +2257,52 @@ static int rk_quant_act_had(const float * src, int8_t * dst,
 // exactly one caller: the RK3576 K-split, whose chunk c reads columns [K0, K0+Kc) out of a
 // [N][Ktot] weight, so the sub-block is strided rather than contiguous and materializing it
 // would cost a second N*Kc buffer per chunk for nothing.
+// Rows fan out like the unrotated weight quant's.
 template <int QMAX>
-static int rk_quant_wt_had(const void * src, bool f16, int8_t * dst,
-                           int64_t N, int64_t K, float * b_scale, float * tmp,
+static int rk_quant_wt_had(const void * src, ggml_type ty, int8_t * dst,
+                           int64_t N, int64_t K, float * b_scale,
                            bool blocks = false, int64_t src_stride = 0) {
     const bool prof = rocket_convprof_on();
-    double rot = 0, qt = 0, t0 = 0;
     if (src_stride <= 0) src_stride = K;
-    for (int64_t n = 0; n < N; n++) {
-        const ggml_fp16_t * brow16 = (const ggml_fp16_t *)src + n * src_stride;
-        const float       * brow32 = (const float       *)src + n * src_stride;
-        if (prof) t0 = rocket_now_ms();
-        for (int64_t k = 0; k < K; k++) tmp[k] = f16 ? ggml_fp16_to_fp32(brow16[k]) : brow32[k];
-        if ((blocks ? rk_hadamard_rotate_blocks(tmp, (int)K)
-                    : rk_hadamard_rotate(tmp, (int)K)) < 0) return -1;
-        if (prof) { rot += rocket_now_ms() - t0; t0 = rocket_now_ms(); }
-        b_scale[n] = rk_quant_row<QMAX>(tmp, dst + n * K, K);
-        if (prof) qt += rocket_now_ms() - t0;
+    if (!blocks && !rk_ispow2((int)K)) rk_build_H60();
+    const int nc = rk_rows_chunks(N);
+    std::vector<float>  tmp((size_t)nc * K);
+    std::vector<double> rot(prof ? (size_t)nc : 0, 0.0), qt(prof ? (size_t)nc : 0, 0.0);
+    std::atomic<bool> failed(false);
+    rk_rows_fanout(nc, N, [&](int c, int64_t n0, int64_t n1) {
+        float * t = tmp.data() + (size_t)c * K;
+        double t0 = 0;
+        for (int64_t n = n0; n < n1 && !failed.load(std::memory_order_relaxed); n++) {
+            if (prof) t0 = rocket_now_ms();
+            const float * row = rk_float_row(src, ty, n * src_stride, K, t);
+            if (row != t) memcpy(t, row, (size_t)K * sizeof(float));   // rotated in place
+            if ((blocks ? rk_hadamard_rotate_blocks(t, (int)K)
+                        : rk_hadamard_rotate(t, (int)K)) < 0) {
+                failed.store(true, std::memory_order_relaxed);
+                return;
+            }
+            if (prof) { rot[c] += rocket_now_ms() - t0; t0 = rocket_now_ms(); }
+            b_scale[n] = rk_quant_row<QMAX>(t, dst + n * K, K);
+            if (prof) qt[c] += rocket_now_ms() - t0;
+        }
+    });
+    if (failed.load()) return -1;
+    if (prof) {
+        rocket_i8prof_arm();
+        for (int c = 0; c < nc; c++) { g_i8prof.wt_rot += rot[c]; g_i8prof.wt_q += qt[c]; }
+        g_i8prof.wt_calls++;
     }
-    if (prof) { rocket_i8prof_arm(); g_i8prof.wt_rot += rot; g_i8prof.wt_q += qt; g_i8prof.wt_calls++; }
     return 0;
 }
 
-static inline int rocket_quant_act_int8_had(const float * src, int8_t * dst,
-                                            int64_t M, int64_t K, float * a_scale, float * tmp) {
-    return rk_quant_act_had<127>(src, dst, M, K, a_scale, tmp);
+static inline int rocket_quant_act_int8_had(const float * src, int8_t * dst, int64_t M, int64_t K,
+                                            float * a_scale, std::vector<float> & rot_scratch) {
+    return rk_quant_act_had<127>(src, dst, M, K, a_scale, rot_scratch);
 }
-static inline int rocket_quant_wt_int8_had(const void * src, bool f16, int8_t * dst,
-                                           int64_t N, int64_t K, float * b_scale, float * tmp,
+static inline int rocket_quant_wt_int8_had(const void * src, ggml_type t, int8_t * dst,
+                                           int64_t N, int64_t K, float * b_scale,
                                            bool blocks = false, int64_t src_stride = 0) {
-    return rk_quant_wt_had<127>(src, f16, dst, N, K, b_scale, tmp, blocks, src_stride);
+    return rk_quant_wt_had<127>(src, t, dst, N, K, b_scale, blocks, src_stride);
 }
 
 // ===========================================================================
@@ -1974,37 +2324,34 @@ static inline void rocket_quant_act_int4(const float * src, int8_t * dst,
                                          int64_t M, int64_t K, float * a_scale) {
     rk_quant_act<7>(src, dst, M, K, a_scale);
 }
-static inline void rocket_quant_wt_int4(const void * src, bool f16, int8_t * dst,
+static inline void rocket_quant_wt_int4(const void * src, ggml_type t, int8_t * dst,
                                         int64_t N, int64_t K, float * b_scale) {
-    rk_quant_wt<7>(src, f16, dst, N, K, b_scale);
+    rk_quant_wt<7>(src, t, dst, N, K, b_scale);
 }
-static inline int rocket_quant_act_int4_had(const float * src, int8_t * dst,
-                                            int64_t M, int64_t K, float * a_scale, float * tmp) {
-    return rk_quant_act_had<7>(src, dst, M, K, a_scale, tmp);
+static inline int rocket_quant_act_int4_had(const float * src, int8_t * dst, int64_t M, int64_t K,
+                                            float * a_scale, std::vector<float> & rot_scratch) {
+    return rk_quant_act_had<7>(src, dst, M, K, a_scale, rot_scratch);
 }
-static inline int rocket_quant_wt_int4_had(const void * src, bool f16, int8_t * dst,
-                                           int64_t N, int64_t K, float * b_scale, float * tmp) {
-    return rk_quant_wt_had<7>(src, f16, dst, N, K, b_scale, tmp);
+static inline int rocket_quant_wt_int4_had(const void * src, ggml_type t, int8_t * dst,
+                                           int64_t N, int64_t K, float * b_scale) {
+    return rk_quant_wt_had<7>(src, t, dst, N, K, b_scale);
 }
 
 // GROUP-WISE int4 quant: rotate the full K row (Hadamard) then quantize each K-group
 // of `group` to int4 with its OWN scale -- the W4 quality lever (a separate dequant
 // scale per K-slice bounds the int4 error, the GPTQ/AWQ regime). dst is [rows*K] int4;
-// scale is [rows*nG] (nG=K/group). tmp is K floats (caller-owned). Hadamard rotates
+// scale is [rows*nG] (nG=K/group). Hadamard rotates
 // the FULL row BEFORE the per-group quant (H is orthogonal, so the rotated per-group
 // scales reconstruct the original dot product exactly via rocket_matmul_int4_groupwise).
 // Returns 0, or <0 if K exceeds the rotation bound (caller -> fp16 fallback).
 // One row of the group-wise int4 quant: load -> (optional) Hadamard-rotate into the
 // caller's per-row scratch `tmp` -> per-group amax/scale -> int4. Rows are independent.
 // Returns 0, or <0 if the rotation rejects K (caller -> fp16 fallback).
-static inline int rk_quant_int4_grouped_row(const float * srcf, const void * srcv, bool from_f32,
-        bool f16, int8_t * dst, int64_t r, int64_t K, int group, int nG, bool had,
+static inline int rk_quant_int4_grouped_row(const void * src, ggml_type ty,
+        int8_t * dst, int64_t r, int64_t K, int group, int nG, bool had,
         float * scale, float * tmp) {
-    if (from_f32) { const float * row = srcf + r * K;
-                    for (int64_t k = 0; k < K; k++) tmp[k] = row[k]; }
-    else { const ggml_fp16_t * b16 = (const ggml_fp16_t *)srcv + r * K;
-           const float * b32 = (const float *)srcv + r * K;
-           for (int64_t k = 0; k < K; k++) tmp[k] = f16 ? ggml_fp16_to_fp32(b16[k]) : b32[k]; }
+    const float * row = rk_float_row(src, ty, r * K, K, tmp);
+    if (row != tmp) memcpy(tmp, row, (size_t)K * sizeof(float));   // rotated in place
     if (had && rk_hadamard_rotate(tmp, (int)K) < 0) return -1;
     // A group is a contiguous run of `group` floats, so it is the same max-abs -> scale ->
     // quantize as a whole row: one lane kernel, per group.
@@ -2015,39 +2362,27 @@ static inline int rk_quant_int4_grouped_row(const float * srcf, const void * src
 }
 
 // GROUP-WISE int4 quant of `rows` weight/activation rows. The per-row Hadamard rotation
-// + group-quant of a 12B model's weights is the dominant resident-build cost; rows are
-// independent, so split them across CPU threads (each owns its own K-float scratch).
-// The result is bit-identical to the serial path (no cross-row state). `tmp` is only the
-// single-thread fallback's scratch. rk_hadamard_rotate is thread-safe (in-place on its
-// `row`, local stack buffers, read-only g_H60 built by the caller before this call).
-static int rocket_quant_int4_grouped(const float * srcf, const void * srcv, bool from_f32,
-                                     bool f16, int8_t * dst, int64_t rows, int64_t K,
-                                     int group, bool had, float * scale, float * tmp) {
+// + group-quant of a 12B model's weights is the dominant resident-build cost, and the
+// activation form runs on every call; rows are independent, so they fan out over the
+// big-core pool (rk_rows_fanout) like the int8 activation quant, each chunk rotating in its
+// own K floats of `rot_scratch`. The result is bit-identical to the serial path
+// (no cross-row state). rk_hadamard_rotate is thread-safe (in-place on its `row`, local
+// stack buffers, read-only g_H60, built here before the fan-out). `src` is [rows,K] of `ty`:
+// an F32 activation, or an F32 / F16 / BF16 weight.
+static int rocket_quant_int4_grouped(const void * src, ggml_type ty, int8_t * dst,
+                                     int64_t rows, int64_t K, int group, bool had,
+                                     float * scale, std::vector<float> & rot_scratch) {
     const int nG = (int)(K / group);
-    unsigned hw = std::thread::hardware_concurrency();
-    int nthr = (int)(hw ? hw : 1);
-    if (nthr > 8) nthr = 8;
-    if (rows < 64 || nthr <= 1) {                 // small: serial (use the caller's tmp)
-        for (int64_t r = 0; r < rows; r++)
-            if (rk_quant_int4_grouped_row(srcf, srcv, from_f32, f16, dst, r, K, group, nG, had, scale, tmp) < 0)
-                return -1;
-        return 0;
-    }
+    if (had && !rk_ispow2((int)K)) rk_build_H60();
+    const int nc = rk_rows_chunks(rows);
+    float * tmp = rk_scratch(rot_scratch, (size_t)nc * K);
     std::atomic<bool> failed(false);
-    auto worker = [&](int64_t r0, int64_t r1) {
-        std::vector<float> t((size_t)K);
+    rk_rows_fanout(nc, rows, [&](int c, int64_t r0, int64_t r1) {
         for (int64_t r = r0; r < r1 && !failed.load(std::memory_order_relaxed); r++)
-            if (rk_quant_int4_grouped_row(srcf, srcv, from_f32, f16, dst, r, K, group, nG, had, scale, t.data()) < 0)
+            if (rk_quant_int4_grouped_row(src, ty, dst, r, K, group, nG, had, scale,
+                                          tmp + (size_t)c * K) < 0)
                 failed.store(true, std::memory_order_relaxed);
-    };
-    std::vector<std::thread> th;
-    const int64_t per = (rows + nthr - 1) / nthr;
-    for (int i = 0; i < nthr; i++) {
-        int64_t r0 = (int64_t)i * per, r1 = r0 + per > rows ? rows : r0 + per;
-        if (r0 >= r1) break;
-        th.emplace_back(worker, r0, r1);
-    }
-    for (auto & t : th) t.join();
+    });
     return failed.load() ? -1 : 0;
 }
 
@@ -2055,11 +2390,123 @@ static int rocket_quant_int4_grouped(const float * srcf, const void * srcv, bool
 // One-shot int8 / int4 / bf16 matmul generators
 // ===========================================================================
 static std::string rocket_weight_key(const ggml_tensor * t);   // defined below (fp16 wcache)
-static size_t rocket_meminfo_bytes(const char * field);        // defined below (init); read in build_resident
 static void   rocket_meminfo_read(const char * const * fields, size_t * out, int n);
 static bool   rocket_parse_mb_budget(const char * name, const char * e, size_t * out_bytes);   // defined below (init)
 static size_t rocket_auto_budget_reserve(void);                            // defined below (init)
 static void   rk_moe_preflight_close(const std::unordered_map<std::string, int> & claims);   // defined below (MoE pre-flight)
+static bool   rk_moe_preflight_dense_admits(size_t bytes);
+static void   rk_moe_preflight_dense_charge(size_t bytes);
+static void   rk_moe_preflight_dense_release(size_t bytes);
+
+// ROCKET_NO_ACT_REUSE=1 converts the activation on every call (rk_int_act, rk_fp16_act, rk76_act),
+// the A/B baseline for the memo. Read once.
+static bool rocket_act_reuse_on(void) {
+    static const int v = rocket_knob_int("ROCKET_NO_ACT_REUSE", 0);
+    return v == 0;
+}
+
+// Is the activation `want` names the one the memo holds? Serves it if so. On a miss the memo is
+// emptied and re-keyed to `want`, its src still null: the caller converts into mm.q / mm.s and
+// sets mm.src = want.src once the conversion succeeded, so a refused fill leaves nothing behind.
+static bool rk_act_memo_lookup(rk_act_memo & mm, const rk_act_memo & want) {
+    if (rocket_act_reuse_on() && mm.holds(want)) {
+        if (rocket_convprof_on()) {
+            if (want.form == RK_ACT_FP16) g_convprof.pack_reused++;
+            else { rocket_i8prof_arm(); g_i8prof.act_reused++; }
+        }
+        return true;
+    }
+    mm.src = nullptr;    mm.data = want.data; mm.epoch = want.epoch; mm.form  = want.form;
+    mm.M   = want.M;     mm.K    = want.K;    mm.K0    = want.K0;    mm.Mp    = want.Mp;
+    mm.group = want.group; mm.had = want.had;
+    return false;
+}
+static rk_act_memo rk_act_key(ggml_backend_rocket_context * ctx, const ggml_tensor * src1,
+                              rk_act_form form, int64_t M, int Mp, int64_t K) {
+    rk_act_memo k;
+    k.src = src1; k.data = src1->data; k.epoch = ctx->graph_epoch; k.form = form;
+    k.M = M; k.Mp = Mp; k.K = K;
+    return k;
+}
+
+// src1's fp16 activation: A[M,K] f32 -> per-row-scaled fp16 [Mp,K] in scratch_A16, pad rows
+// zero, and the M row scales in `scales`, which the caller may fold a weight's pre-scale into.
+// One graph_compute call's projections that read one activation and are not fused -- Q/K/V and
+// gate/up with a streamed quantized weight -- convert it once. Why the rows cannot be stale is
+// rk_int_act's argument below; scratch_A16 has no other writer, so the memo's key always names
+// what it holds.
+static ggml_fp16_t * rk_fp16_act(ggml_backend_rocket_context * ctx, const ggml_tensor * src1,
+                                 int64_t M, int Mp, int64_t K, float * scales) {
+    rk_act_memo & mm = ctx->a16_memo;
+    const rk_act_memo want = rk_act_key(ctx, src1, RK_ACT_FP16, M, Mp, K);
+    if (rk_act_memo_lookup(mm, want)) {
+        memcpy(scales, mm.s.data(), (size_t)M * sizeof(float));
+        return ctx->scratch_A16.data();
+    }
+    ggml_fp16_t * A16 = rocket_pack_activations_scratch(ctx->scratch_A16,
+                            (const float *)src1->data, M, Mp, K, scales);
+    memcpy(rk_scratch(mm.s, (size_t)M), scales, (size_t)M * sizeof(float));
+    mm.src = src1;
+    return A16;
+}
+// One slice of a batched src1 (ne[2] or ne[3] > 1): the same conversion, held by no key, so it
+// empties the memo.
+static ggml_fp16_t * rk_fp16_act_slice(ggml_backend_rocket_context * ctx, const float * A_src,
+                                       int64_t M, int64_t Mp, int64_t K, float * scales) {
+    ctx->a16_memo.src = nullptr;
+    return rocket_pack_activations_scratch(ctx->scratch_A16, A_src, M, Mp, K, scales);
+}
+
+// An RK3588 integer route's activation, for its one-shot and its resident handler alike:
+// A[M,K] f32 -> codes [Mp,K] (pad rows zero) + per-row scales [Mp], or [Mp*(K/group)] for the
+// group-wise int4 form (pad entries 1: the group-wise matmul reads them), rotated when `had`.
+// Returns 0 with *qA and *a_scale set, or <0 if the rotation refused K (the caller falls back).
+//
+// The projections that read one activation -- Q/K/V off the attention norm, gate/up off the
+// FFN norm -- would each convert (and rotate) it again; the fp16 route avoids that by fusing
+// them, and int8 does not fuse (rocket_fuse_on). So the codes are kept in ctx->act_memo and
+// served to every later MUL_MAT of the same graph_compute call that reads the same src1
+// tensor at the same data pointer, M, Mp, K and rotation. They cannot be stale there: a
+// call computes one scheduler split, whose nodes (matmuls, attention, no-op views) each write
+// only their own dst, and ggml-alloc does not hand src1's memory to another tensor while a
+// consumer of src1 is still to run -- the invariant the fused group runner already reads
+// src1 under. The call's epoch is part of the key, so the next call's input cannot match,
+// even in a reused graph whose tensors keep their addresses.
+static int rk_int_act(ggml_backend_rocket_context * ctx, const ggml_tensor * src1, rk_act_form form,
+                      int64_t M, int Mp, int64_t K, bool had, int group,
+                      const int8_t ** qA, const float ** a_scale) {
+    rk_act_memo & mm = ctx->act_memo;
+    rk_act_memo want = rk_act_key(ctx, src1, form, M, Mp, K);
+    want.had = had; want.group = group;
+    if (!rk_act_memo_lookup(mm, want)) {
+        const int64_t nG = group > 0 ? K / group : 1;
+        int8_t * q = rk_scratch(mm.q, (size_t)Mp * K);
+        float  * s = rk_scratch(mm.s, (size_t)Mp * nG);
+        if (Mp > M) memset(q + (size_t)M * K, 0, (size_t)(Mp - M) * K);
+        for (int64_t i = M * nG; i < (int64_t)Mp * nG; i++) s[i] = 1.0f;
+        const float * a = (const float *)src1->data;
+        std::vector<float> & rot = ctx->scratch_rot;
+        int rc = 0;
+        if (form == RK_ACT_INT8) {
+            if (had) rc = rocket_quant_act_int8_had(a, q, M, K, s, rot);
+            else     rocket_quant_act_int8(a, q, M, K, s);
+        } else if (group > 0) {
+            rc = rocket_quant_int4_grouped(a, GGML_TYPE_F32, q, M, K, group, had, s, rot);
+        } else {
+            if (had) rc = rocket_quant_act_int4_had(a, q, M, K, s, rot);
+            else     rocket_quant_act_int4(a, q, M, K, s);
+        }
+        if (rc < 0) return -1;
+        mm.src = src1;
+    }
+    *qA = mm.q.data(); *a_scale = mm.s.data();
+    return 0;
+}
+static int rk_int8_act(ggml_backend_rocket_context * ctx, const ggml_tensor * src1,
+                       int64_t M, int Mp, int64_t K, bool had,
+                       const int8_t ** qA, const float ** a_scale) {
+    return rk_int_act(ctx, src1, RK_ACT_INT8, M, Mp, K, had, 0, qA, a_scale);
+}
 
 // W8A8 int8 matmul for one plain 2D static-weight GEMM, via the one-shot tiled
 // int8 driver. Returns 0 (dst written) or <0 to fall through to the fp16 path.
@@ -2070,14 +2517,13 @@ static int ggml_backend_rocket_mul_mat_int8(
     const ggml_tensor * src0 = dst->src[0];   // weights -> B[N,K]
     const ggml_tensor * src1 = dst->src[1];   // input   -> A[M,K]
 
-    if (ctx->int8_failed) return -1;
+    if (ctx->int8_failed || !rk_breaker_allow(ctx->brk_i8_once)) return -1;
     if (ctx->int8_fd < 0) {
         ctx->int8_fd = rocket_open();
         if (ctx->int8_fd < 0) { ctx->int8_failed = true; return -1; }
     }
 
     const int Mp = rocket_pad_m(M);   // driver needs M%4; pad rows quantize to 0
-    const bool b_f16 = (src0->type == GGML_TYPE_F16);
 
     const bool had = rocket_int8_hadamard(ctx) && rk_hadamard_ok(K);
     if (had) rk_build_H60();
@@ -2102,8 +2548,7 @@ static int ggml_backend_rocket_mul_mat_int8(
         // Return -1 so this weight runs on the fp16 path: int8-mode degrades to "int8
         // for what fits the budget, fp16 for the rest", usable and thrash-free.
         const size_t est = (size_t)N * K + (size_t)N * sizeof(float);
-        if (key.empty() || (ctx->int8_cache_budget != 0
-                            && ctx->int8_resident_bytes + est > ctx->int8_cache_budget))
+        if (key.empty() || !rk_int8_budget_admits(ctx, ctx->int8_resident_bytes, est))
             return -1;
         // A live iterator here means the key is present at a shape/rotation this call
         // cannot use; the insert below replaces that entry, so drop it first.
@@ -2112,9 +2557,8 @@ static int ggml_backend_rocket_mul_mat_int8(
 
         std::vector<int8_t> bq((size_t)N * K);
         std::vector<float>  bs((size_t)N);
-        if (had) { std::vector<float> tmp((size_t)K);
-                   if (rocket_quant_wt_int8_had(src0->data, b_f16, bq.data(), N, K, bs.data(), tmp.data()) < 0) return -1; }
-        else     { rocket_quant_wt_int8(src0->data, b_f16, bq.data(), N, K, bs.data()); }
+        if (had) { if (rocket_quant_wt_int8_had(src0->data, src0->type, bq.data(), N, K, bs.data()) < 0) return -1; }
+        else     { rocket_quant_wt_int8(src0->data, src0->type, bq.data(), N, K, bs.data()); }
 
         rocket_int8_weight e;
         e.qB = std::move(bq); e.b_scale = std::move(bs);
@@ -2127,20 +2571,19 @@ static int ggml_backend_rocket_mul_mat_int8(
                     key.c_str(), N, K, (int)had, ctx->int8_resident_bytes >> 20);
     }
 
-    // ---- activations: always per call (cheap; M is small), out of reused context scratch.
-    // The quantizer writes rows 0..M-1, so qA's pad rows are cleared explicitly -- on a
-    // reused buffer they otherwise carry the previous call's codes into the computed
-    // surface. a_scale's pad entries need no such clear: the matmul does not read them and
-    // the dequant below reads only rows 0..M-1.
-    int8_t * qA      = rk_scratch(ctx->scratch_qA, (size_t)Mp * K);
-    float  * a_scale = rk_scratch(ctx->scratch_ascale, (size_t)Mp);
-    if (Mp > M) memset(qA + (size_t)M * K, 0, (size_t)(Mp - M) * K);
-    if (had) { float * tmp = rk_scratch(ctx->scratch_rot, (size_t)K);
-               if (rocket_quant_act_int8_had((const float *)src1->data, qA, M, K, a_scale, tmp) < 0) return -1; }
-    else     { rocket_quant_act_int8((const float *)src1->data, qA, M, K, a_scale); }
+    // ---- activations: converted per call, or served from this graph_compute call's memo
+    // when another projection already converted the same src1 (rk_int8_act). The quantizer
+    // writes rows 0..M-1 and rk_int8_act clears the pad rows of the codes -- on a reused
+    // buffer they otherwise carry the previous call's codes into the computed surface.
+    // a_scale's pad entries need no such clear: the matmul does not read them and the
+    // dequant below reads only rows 0..M-1.
+    const int8_t * qA      = nullptr;
+    const float  * a_scale = nullptr;
+    if (rk_int8_act(ctx, src1, M, Mp, K, had, &qA, &a_scale) < 0) return -1;
 
     int32_t * C32 = rk_scratch(ctx->scratch_C32, (size_t)Mp * N);
     int rc = rocket_matmul_int8(ctx->int8_fd, Mp, K, N, qA, qB, C32);
+    rk_breaker_note(ctx->brk_i8_once, rc, "one-shot int8");
     if (rc != 0) return -1;
 
     rocket_dequant_int8(C32, (float *)dst->data, M, N, a_scale, b_scale);
@@ -2228,9 +2671,9 @@ static int g_rk76_fe_armed = 0;
 // split K being its own row.
 //
 // `reuse` counts the calls whose activation is the previous call's (the same src1 tensor
-// and data): q, k and v read one activation and gate and up another, and the handler
-// rotates and quantizes it again on each of them. A reuse count says how much of
-// `quant+rot` is a repeat rather than a necessary pass.
+// and data): q, k and v read one activation and gate and up another. The activation memo
+// serves such a call without converting (rk76_act) when both are in one graph_compute call, so
+// `quant+rot` holds the conversions that were made; ROCKET_NO_ACT_REUSE=1 makes every one.
 //
 // `cvt16` is an ARM, not a term this route pays: with ROCKET_RK3576_PROF_CVT16=1 each
 // converged call also narrows its activation to fp16 (rk76_cvt16), the one host pass an
@@ -2458,27 +2901,63 @@ static bool rk76_ksplit(int Ktot, std::vector<int> * out) {
 // It is OFF by default: per-axis input scales at this entry are a coin flip, better on
 // every per-GEMM norm and 38x worse end to end on one model of two, and that measurement
 // was taken on K=1536 projections rather than on `ffn_down`.
+//
+// Rows fan out over the big-core pool (rk_rows_fanout) in two passes, because the per-tensor
+// scale is a maximum over every row: rotate and take each chunk's maximum, reduce, quantize.
+// A maximum does not depend on the order it is taken in and the quantize is per element, so
+// the codes and the scale are bit-identical to the serial loop's at any chunk count
+// (ROCKET_CONVERT_THREADS=1 runs that loop).
 static int rk76_quant_act(const float * src, int8_t * dst, int64_t M, int64_t K,
                           float * a_scale, float * rot, int64_t src_stride = 0,
                           bool per_row = false) {
-    float amax = 0.0f;
     if (src_stride <= 0) src_stride = K;
-    for (int64_t m = 0; m < M; m++) {
-        float * r = rot + m * K;
-        for (int64_t k = 0; k < K; k++) r[k] = src[m * src_stride + k];
-        if (rk76_rotate(r, (int)K) < 0) return -1;
-        const float rmax = rk_amax_row(r, K);
-        if (rmax > amax) amax = rmax;
-        if (per_row) {
-            const float s = (rmax > 0.0f) ? rmax / 127.0f : 1.0f, inv = 1.0f / s;
-            rk_q8_row(r, dst + m * K, K, inv);
-            a_scale[m] = s;
+    const int nc = rk_rows_chunks(M);
+    std::vector<float> camax((size_t)nc, 0.0f);
+    std::atomic<bool>  failed(false);
+    rk_rows_fanout(nc, M, [&](int c, int64_t m0, int64_t m1) {
+        for (int64_t m = m0; m < m1 && !failed.load(std::memory_order_relaxed); m++) {
+            float * r = rot + m * K;
+            memcpy(r, src + m * src_stride, (size_t)K * sizeof(float));
+            if (rk76_rotate(r, (int)K) < 0) { failed.store(true, std::memory_order_relaxed); return; }
+            const float rmax = rk_amax_row(r, K);
+            if (rmax > camax[c]) camax[c] = rmax;
+            if (per_row) {
+                const float s = (rmax > 0.0f) ? rmax / 127.0f : 1.0f, inv = 1.0f / s;
+                rk_q8_row(r, dst + m * K, K, inv);
+                a_scale[m] = s;
+            }
         }
-    }
+    });
+    if (failed.load()) return -1;
     if (per_row) return 0;
+    float amax = 0.0f;
+    for (float v : camax) if (v > amax) amax = v;
     const float s = (amax > 0.0f) ? amax / 127.0f : 1.0f, inv = 1.0f / s;
-    rk_q8_row(rot, dst, M * K, inv);
+    rk_rows_fanout(nc, M, [&](int, int64_t m0, int64_t m1) {
+        rk_q8_row(rot + m0 * K, dst + m0 * K, (m1 - m0) * K, inv);
+    });
     for (int64_t m = 0; m < M; m++) a_scale[m] = s;
+    return 0;
+}
+
+// Chunk [K0, K0+Kc) of src1 as the RK3576 route's codes [M,Kc] and scales [M], converted or
+// served from this graph_compute call's memo: q, k and v read one activation and gate and up
+// another, and each would rotate and quantize it again. The memo holds one conversion, so it
+// serves an unsplit K; a split one's chunks displace each other and convert as before. Why it
+// cannot be stale is rk_int_act's argument. `rot` is the caller's [M,Kc] workspace.
+static int rk76_act(ggml_backend_rocket_context * ctx, const ggml_tensor * src1, int64_t M,
+                    int64_t Ktot, int64_t K0, int64_t Kc, bool per_row, float * rot,
+                    const int8_t ** qA, const float ** a_scale) {
+    rk_act_memo & mm = ctx->act_memo;
+    rk_act_memo want = rk_act_key(ctx, src1, per_row ? RK_ACT_RK3576_ROW : RK_ACT_RK3576_TENSOR,
+                                  M, (int)M, Kc);
+    want.K0 = K0; want.had = true;
+    if (!rk_act_memo_lookup(mm, want)) {
+        if (rk76_quant_act((const float *)src1->data + K0, rk_scratch(mm.q, (size_t)M * Kc), M, Kc,
+                           rk_scratch(mm.s, (size_t)M), rot, Ktot, per_row) < 0) return -1;
+        mm.src = src1;
+    }
+    *qA = mm.q.data(); *a_scale = mm.s.data();
     return 0;
 }
 
@@ -2492,11 +2971,12 @@ static int rk76_quant_act(const float * src, int8_t * dst, int64_t M, int64_t K,
 // `f` is caller-owned [N] scratch. It is a parameter rather than a local because the K-split
 // calls this once per chunk, so a local would be one allocation per chunk per matmul.
 //
-// The loops below are deliberately NOT vectorized. Lane-wise `v * f[n]` would be the same
-// sequence of products and so bit-identical -- the constraint recorded here is on the
-// expression ORDER, not on the width -- but this function's reproducibility is the property
-// every accuracy arm on this route is read against, so a rewrite of it wants a measurement
-// on the part first, not a plausibility argument.
+// The per-element expressions below are deliberately not rewritten into lanes by hand: this
+// function's reproducibility is the property every accuracy arm on this route is read
+// against, and the constraint is on the expression ORDER. Rows fan out over the big-core pool
+// (rk_rows_fanout), which changes no expression -- a row reads its own codes and scale -- so
+// the output is bit-identical to the serial loop's, and the saturation count is a sum of
+// integers.
 static void rk76_dequant(const int8_t * src, float * dst, int64_t M, int64_t N,
                          const float * a_scale, const float * b_scale, const float * scale_n,
                          uint64_t * sat_elems, bool acc, bool per_row_scale, float * f) {
@@ -2507,7 +2987,8 @@ static void rk76_dequant(const int8_t * src, float * dst, int64_t M, int64_t N,
     // standard error and so not a real accuracy change, but it is a gratuitous one, and it
     // costs the shipped path its bit-for-bit reproducibility across builds — which is the
     // property every arm on this route is read against.
-    uint64_t sat = 0;
+    std::atomic<uint64_t> sat_total(0);
+    const int nc = rk_rows_chunks(M);
     if (!per_row_scale) {
         // The shipped path, expression-for-expression. Do NOT fold this into the per-row
         // loop below with a[m] == a_scale[0]: fp32 is not associative and `-ffp-contract`
@@ -2518,50 +2999,59 @@ static void rk76_dequant(const int8_t * src, float * dst, int64_t M, int64_t N,
         // the shipped path its bit-for-bit reproducibility across builds, which is the
         // property every arm on this route is read against.
         for (int64_t n = 0; n < N; n++) f[n] = a_scale[0] * b_scale[n] / scale_n[n];
-        for (int64_t m = 0; m < M; m++) {
+        rk_rows_fanout(nc, M, [&](int, int64_t m0, int64_t m1) {
+            uint64_t sat = 0;
+            for (int64_t m = m0; m < m1; m++) {
+                const int8_t * srow = src + m * N;
+                float * drow = dst + m * N;
+                if (acc) {
+                    for (int64_t n = 0; n < N; n++) {
+                        const int v = srow[n];
+                        if (v >= 127 || v <= -127) sat++;
+                        drow[n] += (float)v * f[n];
+                    }
+                } else {
+                    for (int64_t n = 0; n < N; n++) {
+                        const int v = srow[n];
+                        if (v >= 127 || v <= -127) sat++;
+                        drow[n] = (float)v * f[n];
+                    }
+                }
+            }
+            sat_total.fetch_add(sat, std::memory_order_relaxed);
+        });
+        if (sat_elems) *sat_elems += sat_total.load();
+        return;
+    }
+    for (int64_t n = 0; n < N; n++) f[n] = b_scale[n] / scale_n[n];
+    rk_rows_fanout(nc, M, [&](int, int64_t m0, int64_t m1) {
+        uint64_t sat = 0;
+        for (int64_t m = m0; m < m1; m++) {
             const int8_t * srow = src + m * N;
             float * drow = dst + m * N;
+            const float a = a_scale[m];
             if (acc) {
                 for (int64_t n = 0; n < N; n++) {
                     const int v = srow[n];
                     if (v >= 127 || v <= -127) sat++;
-                    drow[n] += (float)v * f[n];
+                    drow[n] += (float)v * a * f[n];
                 }
             } else {
                 for (int64_t n = 0; n < N; n++) {
                     const int v = srow[n];
                     if (v >= 127 || v <= -127) sat++;
-                    drow[n] = (float)v * f[n];
+                    drow[n] = (float)v * a * f[n];
                 }
             }
         }
-        if (sat_elems) *sat_elems += sat;
-        return;
-    }
-    for (int64_t n = 0; n < N; n++) f[n] = b_scale[n] / scale_n[n];
-    for (int64_t m = 0; m < M; m++) {
-        const int8_t * srow = src + m * N;
-        float * drow = dst + m * N;
-        const float a = a_scale[m];
-        if (acc) {
-            for (int64_t n = 0; n < N; n++) {
-                const int v = srow[n];
-                if (v >= 127 || v <= -127) sat++;
-                drow[n] += (float)v * a * f[n];
-            }
-        } else {
-            for (int64_t n = 0; n < N; n++) {
-                const int v = srow[n];
-                if (v >= 127 || v <= -127) sat++;
-                drow[n] = (float)v * a * f[n];
-            }
-        }
-    }
-    if (sat_elems) *sat_elems += sat;
+        sat_total.fetch_add(sat, std::memory_order_relaxed);
+    });
+    if (sat_elems) *sat_elems += sat_total.load();
 }
 
 // One bootstrap pass: run the entry at `scale_n` and read each column's largest |C8| back
-// as an estimate of that column's accumulator magnitude. Returns <0 if the entry refused.
+// as an estimate of that column's accumulator magnitude. Returns the entry's own status, so
+// the caller's breaker can tell a device failure from a decline.
 //
 // This is how a caller gets the frozen colmax WITHOUT a host int32 GEMM. The accumulator
 // never leaves the part, so the estimate comes from the part's own int8 output: pass one
@@ -2623,9 +3113,9 @@ static int rk76_bootstrap_pass(int fd, int M, int K, int N, const int8_t * qA,
     }();
     const int fe_prof = rk76_prof_on();
     double werr = 0.0;
-    if (rocket_matmul_int8_rk3576_perc_sa(fd, M, K, N, qA, qB, NULL, scale_n,
-                                          rk76_wsa() ? sumabs : NULL, C8, &werr) != 0)
-        return -1;
+    const int rc = rocket_matmul_int8_rk3576_perc_sa(fd, M, K, N, qA, qB, NULL, scale_n,
+                                                     rk76_wsa() ? sumabs : NULL, C8, &werr);
+    if (rc != 0) return rc;
     double fet0 = RK76_FE_T0();
     if (form == 2) {
         std::vector<unsigned char> mx((size_t)N, 0);
@@ -2691,13 +3181,26 @@ static int rk76_calrows(void) {
     return v;
 }
 
+// Opened the way the FA dump's files are (rocket_fadump_write), because the documented launch
+// is sudo -E: a new file only, never through a symlink, readable by its owner. A path that
+// exists is refused, so a rerun needs a fresh name. Every forward flushes what it wrote, and
+// the stream stays open for the life of the process.
+static FILE * rk76_calmap_open(const char * p) {
+    const int fd = open(p, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    FILE * h = fd >= 0 ? fdopen(fd, "w") : NULL;
+    if (!h) {
+        GGML_LOG_WARN("rocket: cannot create ROCKET_RK3576_CALMAP=%s (%s) -- no calibration "
+                      "map is written\n", p, strerror(errno));
+        if (fd >= 0) close(fd);
+        return NULL;
+    }
+    fprintf(h, "key,chunk,fwd,M,Kc,N,n,abound,est1,est2,sat,rmsA,rmsB\n");
+    return h;
+}
 static FILE * rk76_calmap_file(void) {
     static FILE * const f = [] () -> FILE * {
         const char * p = getenv("ROCKET_RK3576_CALMAP");
-        if (!p || !*p) return NULL;
-        FILE * h = fopen(p, "w");
-        if (h) fprintf(h, "key,chunk,fwd,M,Kc,N,n,abound,est1,est2,sat,rmsA,rmsB\n");
-        return h;
+        return (p && *p) ? rk76_calmap_open(p) : NULL;
     }();
     return f;
 }
@@ -2750,7 +3253,6 @@ static int ggml_backend_rocket_mul_mat_rk3576(
     // ---- weights: quantize+rotate ONCE per stable name, and hold the calibration state
     // beside them. Keyed on the weight NAME, as every other cache here is: src0->data is
     // reused by the scheduler across distinct weights.
-    const bool b_f16 = (src0->type == GGML_TYPE_F16);
     const std::string key = rocket_weight_key(src0);
     auto it = key.empty() ? ctx->rk76_wcache.end() : ctx->rk76_wcache.find(key);
     if (it != ctx->rk76_wcache.end() && (it->second.N != N || it->second.K != K)) {
@@ -2769,15 +3271,11 @@ static int ggml_backend_rocket_mul_mat_rk3576(
         const size_t est = (size_t)N * K
                          + kc.size() * (size_t)N * (3 * sizeof(float) + sizeof(double)
                                                     + sizeof(int64_t));
-        if (key.empty() || (ctx->int8_cache_budget != 0
-                            && ctx->rk76_resident_bytes + est > ctx->int8_cache_budget))
+        if (key.empty() || !rk_int8_budget_admits(ctx, ctx->rk76_resident_bytes, est))
             return -1;   // don't re-quantize per call; this weight runs on the fp16 path
         rocket_rk3576_weight e;
         e.ch.resize(kc.size());
         {
-            int kmax = 0;
-            for (size_t c = 0; c < kc.size(); c++) if (kc[c] > kmax) kmax = kc[c];
-            std::vector<float> tmp((size_t)kmax);
             int k0 = 0;
             for (size_t c = 0; c < kc.size(); c++) {
                 rocket_rk3576_chunk & q = e.ch[c];
@@ -2786,12 +3284,10 @@ static int ggml_backend_rocket_mul_mat_rk3576(
                 q.b_scale.resize((size_t)N);
                 // Chunk c is columns [K0, K0+Kc) of a [N][Ktot] weight, so the source row
                 // pitch is Ktot and the base is offset by K0 ELEMENTS of the source type.
-                const void * base = b_f16
-                    ? (const void *)((const ggml_fp16_t *)src0->data + q.K0)
-                    : (const void *)((const float       *)src0->data + q.K0);
-                if (rocket_quant_wt_int8_had(base, b_f16, q.qB.data(), N, q.Kc,
-                                             q.b_scale.data(), tmp.data(),
-                                             rk76_rot_blocks(q.Kc), K) < 0) return -1;
+                const void * base = (const char *)src0->data
+                                  + (size_t)q.K0 * ggml_type_size(src0->type);
+                if (rocket_quant_wt_int8_had(base, src0->type, q.qB.data(), N, q.Kc,
+                                             q.b_scale.data(), rk76_rot_blocks(q.Kc), K) < 0) return -1;
                 q.cbound.resize((size_t)N);
                 q.sumabs.resize((size_t)N);
                 q.colmax.assign((size_t)N, 0.0);
@@ -2850,19 +3346,18 @@ static int ggml_backend_rocket_mul_mat_rk3576(
     // ---- scratch, sized for the WIDEST chunk and reused by all of them, and held on the
     // CONTEXT across calls (see rk_scratch). One sizing a call however K is cut, and after
     // the first call at a given shape the `valloc` bucket below is the resize's no-op rather
-    // than an mmap + fault + memset of M*Kmax + M*Kmax + M*N bytes.
+    // than an mmap + fault + memset of M*Kmax + M*N bytes. The codes and scales live in the
+    // activation memo (rk76_act), whose buffers are grow-only in the same way.
     //
     // There is no pad-row question on this part: M carries no constraint here, and
-    // rk76_quant_act writes all M rows of `rot`, `qA` and `a_scale` on both the per-tensor
-    // and the per-row branch.
+    // rk76_quant_act writes all M rows of `rot`, the codes and the scales on both the
+    // per-tensor and the per-row branch.
     const int fe_prof = rk76_prof_on();
     int kmax = 0;
     for (size_t c = 0; c < w.ch.size(); c++) if (w.ch[c].Kc > kmax) kmax = w.ch[c].Kc;
     double fet0 = RK76_FE_T0();
     float  * rot     = rk_scratch(ctx->scratch_rot, (size_t)M * kmax);
-    int8_t * qA      = rk_scratch(ctx->scratch_qA, (size_t)M * kmax);
     int8_t * C8      = rk_scratch(ctx->scratch_C8, (size_t)M * N);
-    float  * a_scale = rk_scratch(ctx->scratch_ascale, (size_t)M);
     float  * dqf     = rk_scratch(ctx->scratch_dqf, (size_t)N);  // rk76_dequant's [N] scratch
     RK76_FE_ADD(valloc, fet0);
     if (fe_prof) g_rk76_fe.calls++;
@@ -2897,11 +3392,11 @@ static int ggml_backend_rocket_mul_mat_rk3576(
         rk76_shape_row * sh = (fe_prof && !calibrating) ? rk76_shape_row_for(M, q.Kc, N)
                                                         : nullptr;
 
-        // activations: chunk c's columns, rotated and quantized, every call
+        // activations: chunk c's columns, rotated and quantized, or this call's memo
         fet0 = RK76_FE_T0();
-        if (rk76_quant_act((const float *)src1->data + q.K0, qA, M, q.Kc,
-                           a_scale, rot, K, arow) < 0)
-            return -1;
+        const int8_t * qA      = nullptr;
+        const float  * a_scale = nullptr;
+        if (rk76_act(ctx, src1, M, K, q.K0, q.Kc, arow, rot, &qA, &a_scale) < 0) return -1;
         RK76_FE_ADDS(quant, fet0, sh);
 
         if (calibrating) {
@@ -2920,16 +3415,21 @@ static int ggml_backend_rocket_mul_mat_rk3576(
             // its surface is what the call returns.
             int M1 = M;
             if (rk76_calrows() > 0 && rk76_calrows() < M) M1 = rk76_calrows();
-            if (rk76_bootstrap_pass(ctx->rk76_fd, M1, q.Kc, N, qA, q.qB.data(),
-                                    q.cbound.data(), q.sumabs.data(),
-                                    C8, est1.data(), NULL) < 0)
-                return -1;
-            for (int n = 0; n < N; n++)
-                sc2[n] = (float)(127.0 / (est1[n] * (double)ctx->rk76_bootmargin));
-            if (rk76_bootstrap_pass(ctx->rk76_fd, M, q.Kc, N, qA, q.qB.data(),
-                                    sc2.data(), q.sumabs.data(),
-                                    C8, est2.data(), sat.data()) < 0)
-                return -1;
+            // Both passes are device calls, so they answer to the route's breaker as the
+            // converged call below does: a board whose NPU fails every job is bypassed during
+            // calibration too, rather than paying a failed attempt per op until it converges.
+            int brc = rk76_bootstrap_pass(ctx->rk76_fd, M1, q.Kc, N, qA, q.qB.data(),
+                                          q.cbound.data(), q.sumabs.data(),
+                                          C8, est1.data(), NULL);
+            if (brc == 0) {
+                for (int n = 0; n < N; n++)
+                    sc2[n] = (float)(127.0 / (est1[n] * (double)ctx->rk76_bootmargin));
+                brc = rk76_bootstrap_pass(ctx->rk76_fd, M, q.Kc, N, qA, q.qB.data(),
+                                          sc2.data(), q.sumabs.data(),
+                                          C8, est2.data(), sat.data());
+            }
+            rk_breaker_note(ctx->brk_rk76, brc, "RK3576 W8A8");
+            if (brc != 0) return -1;
             for (int n = 0; n < N; n++) {
                 const double v = sat[n] ? est1[n] * (double)ctx->rk76_bootmargin : est2[n];
                 if (v > q.colmax[n]) q.colmax[n] = v;
@@ -3062,14 +3562,13 @@ static int ggml_backend_rocket_mul_mat_int4(
     const ggml_tensor * src0 = dst->src[0];   // weights -> B[N,K]
     const ggml_tensor * src1 = dst->src[1];   // input   -> A[M,K]
 
-    if (ctx->int4_failed) return -1;
+    if (ctx->int4_failed || !rk_breaker_allow(ctx->brk_i4_once)) return -1;
     if (ctx->int4_fd < 0) {
         ctx->int4_fd = rocket_open();
         if (ctx->int4_fd < 0) { ctx->int4_failed = true; return -1; }
     }
 
     const int Mp = rocket_pad_m(M);   // driver needs M%4; pad rows quantize to 0
-    const bool b_f16 = (src0->type == GGML_TYPE_F16);
 
     const bool had = rocket_int4_hadamard(ctx) && rk_hadamard_ok(K);
     if (had) rk_build_H60();
@@ -3112,11 +3611,9 @@ static int ggml_backend_rocket_mul_mat_int4(
 
         std::vector<int8_t> bq((size_t)N * K);
         std::vector<float>  bs((size_t)N * nG);
-        if (group > 0) { std::vector<float> tmp((size_t)K);
-                   if (rocket_quant_int4_grouped(nullptr, src0->data, false, b_f16, bq.data(), N, K, group, had, bs.data(), tmp.data()) < 0) return -1; }
-        else if (had) { std::vector<float> tmp((size_t)K);
-                   if (rocket_quant_wt_int4_had(src0->data, b_f16, bq.data(), N, K, bs.data(), tmp.data()) < 0) return -1; }
-        else     { rocket_quant_wt_int4(src0->data, b_f16, bq.data(), N, K, bs.data()); }
+        if (group > 0) { if (rocket_quant_int4_grouped(src0->data, src0->type, bq.data(), N, K, group, had, bs.data(), ctx->scratch_rot) < 0) return -1; }
+        else if (had)  { if (rocket_quant_wt_int4_had(src0->data, src0->type, bq.data(), N, K, bs.data()) < 0) return -1; }
+        else           { rocket_quant_wt_int4(src0->data, src0->type, bq.data(), N, K, bs.data()); }
 
         rocket_int4_weight e;
         e.qB = std::move(bq); e.b_scale = std::move(bs);
@@ -3129,36 +3626,27 @@ static int ggml_backend_rocket_mul_mat_int4(
                     key.c_str(), N, K, (int)had, group, ctx->int4_resident_bytes >> 20);
     }
 
-    // ---- activations: always per call (cheap; M is small), int4 [Mp,K] out of reused
-    // context scratch. The quantizers write rows 0..M-1, so both the codes and the scales
-    // of the pad rows are re-established explicitly (codes 0, scale 1) rather than inherited.
-    int8_t * qA = rk_scratch(ctx->scratch_qA, (size_t)Mp * K);
-    if (Mp > M) memset(qA + (size_t)M * K, 0, (size_t)(Mp - M) * K);
+    // ---- activations: int4 [Mp,K], converted per call or served from this graph_compute
+    // call's memo (rk_int_act). The pad rows' codes are 0 and their scales 1.
+    const int8_t * qA      = nullptr;
+    const float  * a_scale = nullptr;
+    if (rk_int_act(ctx, src1, RK_ACT_INT4, M, Mp, K, had, group, &qA, &a_scale) < 0) return -1;
     if (group > 0) {
         // group-wise: per-(row,group) scales, fp32-accumulating matmul applies them.
-        float * a_scale = rk_scratch(ctx->scratch_ascale, (size_t)Mp * nG);
-        for (int64_t i = (int64_t)M * nG; i < (int64_t)Mp * nG; i++) a_scale[i] = 1.0f;
-        float * tmp = rk_scratch(ctx->scratch_rot, (size_t)K);
-        if (rocket_quant_int4_grouped((const float *)src1->data, nullptr, true, false,
-                                      qA, M, K, group, had, a_scale, tmp) < 0) return -1;
         float * Cf = rk_scratch(ctx->scratch_Cf, (size_t)Mp * N);
         int rc = rocket_matmul_int4_groupwise(ctx->int4_fd, Mp, K, N, qA, qB,
                                               a_scale, b_scale, Cf, group);
+        rk_breaker_note(ctx->brk_i4_once, rc, "one-shot int4");
         if (rc != 0) return -1;
         memcpy((float *)dst->data, Cf, (size_t)M * N * sizeof(float));  // first M rows
         return 0;
     }
 
-    float * a_scale = rk_scratch(ctx->scratch_ascale, (size_t)Mp);
-    for (int64_t i = M; i < Mp; i++) a_scale[i] = 1.0f;
-    if (had) { float * tmp = rk_scratch(ctx->scratch_rot, (size_t)K);
-               if (rocket_quant_act_int4_had((const float *)src1->data, qA, M, K, a_scale, tmp) < 0) return -1; }
-    else     { rocket_quant_act_int4((const float *)src1->data, qA, M, K, a_scale); }
-
     int32_t * C32 = rk_scratch(ctx->scratch_C32, (size_t)Mp * N);
     // kt_cap=480: [-7,7] int4 -> |K-tile partial| <= 49*480 < 32767, so the int16
     // output cannot saturate regardless of K (safe without ROCKET_MM_KT).
     int rc = rocket_matmul_int4_ex(ctx->int4_fd, Mp, K, N, qA, qB, C32, 480);
+    rk_breaker_note(ctx->brk_i4_once, rc, "one-shot int4");
     if (rc != 0) return -1;
 
     rocket_dequant_int8(C32, (float *)dst->data, M, N, a_scale, b_scale);
@@ -3275,6 +3763,76 @@ static int ggml_backend_rocket_mul_mat_bf16(
 // ===========================================================================
 // Resident int8 / int4 matmul paths (weight held in NPU tile BOs)
 // ===========================================================================
+// One fp16 GEMM, C[Mp,N] = A[Mp,K] * B[N,K]^T, for the dense streaming route and the MoE fp16
+// route. Prefer the streaming context (persistent fds + per-shape resident scratch BOs, B
+// re-packed per call). It also shares the A-pack across workers. On a miss (disabled, a driver
+// error, an open breaker) drop to the per-call mt path, which opens its own fds. Returns the
+// last attempt's status, <0 with nothing attempted when both breakers are open; *tried_mt says
+// whether the per-call path ran, which is what the caller's error line reports on.
+static int rk_fp16_gemm(ggml_backend_rocket_context * ctx, int Mp, int K, int N,
+                        const ggml_fp16_t * A16, const ggml_fp16_t * Bp, ggml_fp16_t * C16,
+                        bool * tried_mt) {
+    static const int no_stream = rocket_knob_int("ROCKET_NO_STREAM", 0);
+    int rc = -1;
+    *tried_mt = false;
+    if (!no_stream && !ctx->stream_failed && rk_breaker_allow(ctx->brk_stream)) {
+        if (!ctx->stream) {
+            ctx->stream = rocket_stream_create(ctx->n_threads);
+            if (!ctx->stream) ctx->stream_failed = true;
+        }
+        if (ctx->stream) {
+            rc = rocket_matmul_fp16_stream(ctx->stream, Mp, K, N,
+                    reinterpret_cast<const _Float16 *>(A16),
+                    reinterpret_cast<const _Float16 *>(Bp),
+                    reinterpret_cast<_Float16 *>(C16));
+            rk_breaker_note(ctx->brk_stream, rc, "fp16 stream");
+        }
+    }
+    if (rc != 0 && rk_breaker_allow(ctx->brk_mt)) {
+        *tried_mt = true;
+        rc = rocket_matmul_fp16_mt(Mp, K, N,
+                reinterpret_cast<const _Float16 *>(A16),
+                reinterpret_cast<const _Float16 *>(Bp),
+                reinterpret_cast<_Float16 *>(C16),
+                ctx->n_threads);
+        rk_breaker_note(ctx->brk_mt, rc, "fp16 per-call");
+    }
+    return rc;
+}
+
+// rk_fp16_gemm with C as fp32 in dst [M,N], row m scaled by scales[m]. The streaming context
+// writes dst itself; the per-call mt path goes through fp16 scratch.
+static int rk_fp16_gemm_f32(ggml_backend_rocket_context * ctx, int Mp, int K, int N,
+                            const ggml_fp16_t * A16, const ggml_fp16_t * Bp, float * dst,
+                            int64_t M, const float * scales, bool * tried_mt) {
+    static const int no_stream = rocket_knob_int("ROCKET_NO_STREAM", 0);
+    *tried_mt = false;
+    if (!no_stream && !ctx->stream_failed && rk_breaker_allow(ctx->brk_stream)) {
+        if (!ctx->stream) {
+            ctx->stream = rocket_stream_create(ctx->n_threads);
+            if (!ctx->stream) ctx->stream_failed = true;
+        }
+        if (ctx->stream) {
+            const _Float16 * Bs[1] = { reinterpret_cast<const _Float16 *>(Bp) };
+            const rocket_f32_dst out = { dst, N, (size_t)N };
+            const int rc = rocket_matmul_fp16_stream_f32(ctx->stream, Mp, K, Bs, &N, 1,
+                    reinterpret_cast<const _Float16 *>(A16), &out, 1, (int)M, scales);
+            rk_breaker_note(ctx->brk_stream, rc, "fp16 stream");
+            if (rc == 0) return 0;
+        }
+    }
+    if (!rk_breaker_allow(ctx->brk_mt)) return -1;
+    *tried_mt = true;
+    ggml_fp16_t * C16 = rk_scratch(ctx->scratch_C16, (size_t)Mp * N);
+    const int rc = rocket_matmul_fp16_mt(Mp, K, N,
+            reinterpret_cast<const _Float16 *>(A16),
+            reinterpret_cast<const _Float16 *>(Bp),
+            reinterpret_cast<_Float16 *>(C16), ctx->n_threads);
+    rk_breaker_note(ctx->brk_mt, rc, "fp16 mt");
+    if (rc == 0) rocket_unpack_output(C16, dst, M, N, scales);
+    return rc;
+}
+
 // RESIDENT int8 path. Defined later (the madvise reclaim, reused here to drop
 // the F16 source once the int8 tiles are resident).
 static bool   rocket_prepack_madvise_on(void);
@@ -3299,8 +3857,7 @@ static int ggml_backend_rocket_mul_mat_int8_resident(
         if (!ctx->i8_dev) { ctx->i8_dev_failed = true; return -1; }
     }
 
-    const int  Mp    = rocket_pad_m(M);
-    const bool b_f16 = (src0->type == GGML_TYPE_F16);
+    const int  Mp  = rocket_pad_m(M);
     const bool had = rocket_int8_hadamard(ctx) && rk_hadamard_ok(K);
     if (had) rk_build_H60();
 
@@ -3321,6 +3878,7 @@ static int ggml_backend_rocket_mul_mat_int8_resident(
             w = it->second.w; b_scale = it->second.b_scale.data();   // reuse across M
         } else {                              // genuine shape/hadamard change: re-pack
             rocket_i8_ctx * dev = ctx->i8_dev;
+            rk_moe_preflight_dense_release(it->second.bytes);
             rk_cache_evict(ctx->i8_rwcache, it, ctx->i8_resident_bytes,
                            [dev](rocket_i8_resident & e) { rocket_i8_weights_free(dev, e.w); });
         }
@@ -3332,17 +3890,16 @@ static int ggml_backend_rocket_mul_mat_int8_resident(
         // from the packed weight after the fact (rocket_i8_weights_bytes) and used
         // for the running total, so the cap tracks the true NPU-BO footprint.
         const size_t est = (size_t)N * K + (size_t)N * sizeof(float);
-        if (ctx->int8_cache_budget != 0
-            && ctx->i8_resident_bytes + est > ctx->int8_cache_budget)
+        if (!rk_int8_budget_admits(ctx, ctx->i8_resident_bytes, est)
+            || !rk_moe_preflight_dense_admits(est))
             return -1;                        // over budget -> fp16 streams this weight
 
         // quantize (+rotate) the weight to host int8 ONCE; the resident pack
         // scatters it into NPU tiles, after which the host vectors are dropped.
         std::vector<int8_t> bq((size_t)N * K);
         std::vector<float>  bs((size_t)N);
-        if (had) { std::vector<float> tmp((size_t)K);
-                   if (rocket_quant_wt_int8_had(src0->data, b_f16, bq.data(), N, K, bs.data(), tmp.data()) < 0) return -1; }
-        else     { rocket_quant_wt_int8(src0->data, b_f16, bq.data(), N, K, bs.data()); }
+        if (had) { if (rocket_quant_wt_int8_had(src0->data, src0->type, bq.data(), N, K, bs.data()) < 0) return -1; }
+        else     { rocket_quant_wt_int8(src0->data, src0->type, bq.data(), N, K, bs.data()); }
 
         rocket_i8_weights * rw = rocket_i8_weights_pack(ctx->i8_dev, Mp, K, N, bq.data());
         if (!rw) {                            // IOVA/alloc exhausted: latch + stream the rest
@@ -3363,6 +3920,7 @@ static int ggml_backend_rocket_mul_mat_int8_resident(
         auto & slot = (ctx->i8_rwcache[key] = std::move(e));
         rw_guard.dismiss();
         ctx->i8_resident_bytes += resident_bytes;
+        rk_moe_preflight_dense_charge(resident_bytes);
         w = slot.w; b_scale = slot.b_scale.data();
         if (rocket_debug_on())
             GGML_LOG_DEBUG("[int8-resident] +%-22s N=%6d K=%6d had=%d  resident=%zuMB\n",
@@ -3381,15 +3939,12 @@ static int ggml_backend_rocket_mul_mat_int8_resident(
         }
     }
 
-    // ---- activations: per call (rotated when hadamard), int8 [Mp,K] out of reused context
-    // scratch. qA's pad rows M..Mp-1 are cleared explicitly (the quantizer writes only
-    // 0..M-1); a_scale's are not read -- see the one-shot int8 path for why.
-    int8_t * qA      = rk_scratch(ctx->scratch_qA, (size_t)Mp * K);
-    float  * a_scale = rk_scratch(ctx->scratch_ascale, (size_t)Mp);
-    if (Mp > M) memset(qA + (size_t)M * K, 0, (size_t)(Mp - M) * K);
-    if (had) { float * tmp = rk_scratch(ctx->scratch_rot, (size_t)K);
-               if (rocket_quant_act_int8_had((const float *)src1->data, qA, M, K, a_scale, tmp) < 0) return -1; }
-    else     { rocket_quant_act_int8((const float *)src1->data, qA, M, K, a_scale); }
+    // ---- activations: per call (rotated when hadamard), int8 [Mp,K], or this graph_compute
+    // call's memo when a projection sharing src1 already converted it (rk_int8_act). The pad
+    // rows' codes are zero; a_scale's are not read -- see the one-shot int8 path for why.
+    const int8_t * qA      = nullptr;
+    const float  * a_scale = nullptr;
+    if (rk_int8_act(ctx, src1, M, Mp, K, had, &qA, &a_scale) < 0) return -1;
 
     int32_t * C32 = rk_scratch(ctx->scratch_C32, (size_t)Mp * N);
     int rc = rocket_matmul_int8_prepacked(ctx->i8_dev, Mp, K, N, qA, C32, w);
@@ -3420,8 +3975,7 @@ static int ggml_backend_rocket_mul_mat_int4_resident(
         if (!ctx->i4_dev) { ctx->i4_dev_failed = true; return -1; }
     }
 
-    const int  Mp    = rocket_pad_m(M);
-    const bool b_f16 = (src0->type == GGML_TYPE_F16);
+    const int  Mp  = rocket_pad_m(M);
 
     const bool had = rocket_int4_hadamard(ctx) && rk_hadamard_ok(K);
     if (had) rk_build_H60();
@@ -3465,9 +4019,8 @@ static int ggml_backend_rocket_mul_mat_int4_resident(
 
         std::vector<int8_t> bq((size_t)N * K);
         std::vector<float>  bs((size_t)N * nG);
-        { std::vector<float> tmp((size_t)K);
-          if (rocket_quant_int4_grouped(nullptr, src0->data, false, b_f16, bq.data(),
-                                        N, K, group, had, bs.data(), tmp.data()) < 0) return -1; }
+        if (rocket_quant_int4_grouped(src0->data, src0->type, bq.data(), N, K, group, had,
+                                      bs.data(), ctx->scratch_rot) < 0) return -1;
 
         rocket_i4_weights * rw = rocket_i4_weights_pack_gw(ctx->i4_dev, Mp, K, N, bq.data(), group);
         if (!rw) {                            // IOVA/alloc exhausted: latch + one-shot the rest
@@ -3502,24 +4055,24 @@ static int ggml_backend_rocket_mul_mat_int4_resident(
         }
     }
 
-    // ---- activations: per call, group-wise int4 [Mp,K], rotated when hadamard, out of
-    // reused context scratch. a_scale is [Mp*nG]; the matmul applies a_scale*b_scale per
-    // group in fp32. The quantizer writes rows 0..M-1, so the pad rows' codes (0) and
-    // scales (1) are re-established explicitly rather than inherited from the last call.
-    int8_t * qA      = rk_scratch(ctx->scratch_qA, (size_t)Mp * K);
-    float  * a_scale = rk_scratch(ctx->scratch_ascale, (size_t)Mp * nG);
-    if (Mp > M) memset(qA + (size_t)M * K, 0, (size_t)(Mp - M) * K);
-    for (int64_t i = (int64_t)M * nG; i < (int64_t)Mp * nG; i++) a_scale[i] = 1.0f;
-    { float * tmp = rk_scratch(ctx->scratch_rot, (size_t)K);
-      if (rocket_quant_int4_grouped((const float *)src1->data, nullptr, true, false,
-                                    qA, M, K, group, had, a_scale, tmp) < 0) return -1; }
+    // ---- activations: group-wise int4 [Mp,K], rotated when hadamard, converted per call or
+    // served from this graph_compute call's memo (rk_int_act). a_scale is [Mp*nG]; the matmul
+    // applies a_scale*b_scale per group in fp32. The pad rows' codes are 0 and scales 1.
+    const int8_t * qA      = nullptr;
+    const float  * a_scale = nullptr;
+    if (rk_int_act(ctx, src1, RK_ACT_INT4, M, Mp, K, had, group, &qA, &a_scale) < 0) return -1;
 
-    float * Cf = rk_scratch(ctx->scratch_Cf, (size_t)Mp * N);
+    // At an aligned M the library's row-major fp32 [Mp,N] output has dst's shape, so it is
+    // written into dst directly; a padded M goes through scratch and copies its first M rows.
+    // A failed call can leave dst partly written, and every route the caller falls back to
+    // (the one-shot int4, the fp16 route, the CPU) rewrites all of it.
+    float * Cf = (Mp == M) ? (float *)dst->data : rk_scratch(ctx->scratch_Cf, (size_t)Mp * N);
     int rc = rocket_matmul_int4_prepacked_gw(ctx->i4_dev, Mp, K, N, qA,
                                              a_scale, b_scale, Cf, w);
     rk_breaker_note(ctx->brk_i4, rc, "resident int4");
     if (rc != 0) return -1;
-    memcpy((float *)dst->data, Cf, (size_t)M * N * sizeof(float));  // first M rows
+    if (Cf != (float *)dst->data)
+        memcpy((float *)dst->data, Cf, (size_t)M * N * sizeof(float));  // first M rows
     return 0;
 }
 
@@ -3581,7 +4134,8 @@ static int rocket_dequant_threads(void) {
 // reuse on return (no async work outlives run()). run() is serialized, so concurrent
 // callers (an in-process multi-instance pool) take turns -- each turn already uses every
 // worker, so this is correct core usage, not contention. Intentionally never destroyed
-// (workers reclaimed at process exit) to avoid static-destruction-order hazards.
+// (workers reclaimed at process exit) to avoid static-destruction-order hazards; the DL module
+// is linked -z nodelete, so a host's dlclose does not unmap the text the workers run in.
 class rocket_dequant_pool {
 public:
     explicit rocket_dequant_pool(int nthreads) : n_(nthreads < 1 ? 1 : nthreads) {
@@ -3628,11 +4182,37 @@ private:
 };
 
 // Lazily-created, leaked-at-exit process-wide dequant pool (see rocket_dequant_pool).
-// First touched by the first quantized matmul that fans out; an F16-only model never
-// creates it.
+// First touched by the first host convert or quantized matmul that fans out (an fp16 matmul of
+// 64 or more rows is enough). Its idle workers block on a condition variable.
 static rocket_dequant_pool & rocket_get_dequant_pool(void) {
     static rocket_dequant_pool * pool = new rocket_dequant_pool(rocket_dequant_threads());
     return *pool;
+}
+
+// The host converts' row fan-out (declared before the fp16 activation pack). ROCKET_CONVERT_THREADS
+// caps its width: 1 runs every convert serially on the calling thread (the A/B baseline), unset
+// or 0 takes the pool's width. Read once.
+static int rocket_convert_threads(void) {
+    static const int v = rocket_knob_int("ROCKET_CONVERT_THREADS", 0);
+    return v;
+}
+static int rk_rows_chunks(int64_t rows) {
+    const int want = rocket_convert_threads();
+    if (want == 1 || rows < RK_ROWS_FANOUT_MIN) return 1;
+    const int have = rocket_get_dequant_pool().size();
+    return (want > 1 && want < have) ? want : have;
+}
+static void rk_rows_fanout(int nc, int64_t rows,
+                           const std::function<void(int, int64_t, int64_t)> & job) {
+    if (nc <= 1 || rows <= 0) { job(0, 0, rows); return; }
+    const int64_t per = (rows + nc - 1) / nc;
+    rocket_get_dequant_pool().run([&](int i) {
+        if (i >= nc) return;                     // pool wider than nc
+        const int64_t r0 = (int64_t)i * per;
+        if (r0 >= rows) return;
+        const int64_t r1 = r0 + per > rows ? rows : r0 + per;
+        job(i, r0, r1);
+    });
 }
 
 // Convert a static weight tensor's row-major [N,K] payload (any ggml type other than
@@ -3652,7 +4232,7 @@ static bool rocket_weight_to_fp16(const void * B_src, ggml_type t,
         // runs per micro-batch on the prefill critical path, and rows are independent.
         const float * b = (const float *)B_src;
         auto cvt_rows = [&](int64_t n0, int64_t n1) {
-            ggml_fp32_to_fp16_row(b + n0 * K, B16 + n0 * K, (n1 - n0) * K);
+            rk_f32_to_f16_row(b + n0 * K, B16 + n0 * K, (n1 - n0) * K);
         };
         const int nthr = rocket_dequant_threads();
         if (N < 64 || nthr <= 1) { cvt_rows(0, N); return true; }
@@ -3672,8 +4252,7 @@ static bool rocket_weight_to_fp16(const void * B_src, ggml_type t,
         // the persistent dequant pool. Bit-identical to the serial loop -- disjoint
         // output rows, no cross-row state -- and mirrors the quantized fan-out below.
         auto cvt_rows = [&](int64_t n0, int64_t n1) {
-            for (int64_t i = n0 * K; i < n1 * K; i++)
-                B16[i] = ggml_fp32_to_fp16(ggml_bf16_to_fp32(b[i]));
+            rk_bf16_to_f16_row(b + n0 * K, B16 + n0 * K, (n1 - n0) * K);
         };
         const int nthr = rocket_dequant_threads();
         if (N < 64 || nthr <= 1) { cvt_rows(0, N); return true; }
@@ -3699,7 +4278,7 @@ static bool rocket_weight_to_fp16(const void * B_src, ggml_type t,
             std::vector<float> frow((size_t)K);
             for (int64_t n = n0; n < n1; n++) {
                 tr->to_float((const char *)B_src + (size_t)n * rbytes, frow.data(), K);
-                ggml_fp32_to_fp16_row(frow.data(), B16 + n * K, K);
+                rk_f32_to_f16_row(frow.data(), B16 + n * K, K);
             }
         };
         const int nthr = rocket_dequant_threads();
@@ -3725,6 +4304,147 @@ static bool rocket_weight_to_fp16(const void * B_src, ggml_type t,
     return false;
 }
 
+// ---------------------------------------------------------------------------
+// The power-of-two weight pre-scale, for an op that declares an accumulator below F16.
+//
+// An fp16 route holds three kinds of fp16 intermediate: the packed activation, the weight,
+// and the GEMM's output, including each K-partial the DPU adds under ROCKET_KACC. The
+// activation pack divides every row by its own largest magnitude, so |a| <= 1. If the weight
+// is also held below 1 in magnitude, every partial sum the GEMM forms is bounded by K:
+//
+//     |c[m,n]| = |sum_k a[m,k] * b[n,k]| <= sum_k |b[n,k]| < K
+//
+// and fp16 represents that for K <= RK_PRESCALE_MAX_K, whatever the weight's own range. So
+// the slice is written as B * 2^-e, with e chosen to put its largest magnitude in [0.5, 1),
+// and 2^e goes back into the fp32 per-row factor the unpack already multiplies by. Scaling by
+// a power of two moves only the exponent, so neither step rounds a value that stays in fp16's
+// normal range (2^-14 and up after the scale): the pre-scale adds no error of its own there
+// [host-computed]. The device GEMM is expected to commute with it the same way, since every
+// product of a slice moves by the same power of two [expected; gated by test-rocket-matmul and
+// test-rocket-moe on the board].
+//
+// NVFP4 is the type this exists for. Its raw decode is an E2M1 code (up to 6) times a UE4M3
+// sub-block scale (up to 448), so values reach 2688 [host-computed], and the per-tensor global
+// scale that brings them into a model's range is a separate F32 tensor multiplied in after the
+// matmul. llama.cpp declares a BF16 accumulator on every MUL_MAT and MUL_MAT_ID whose weight is
+// NVFP4. Raw, a product sum over K of a few thousand passes fp16's 65504.
+//
+// One decode pass. Each row is scaled by its own power of two as it is converted, and only the
+// rows whose own exponent sits below the slice's are then rescaled in fp16 by the difference.
+// That rescale is another power of two, exact on the same terms, and costs one pass over the
+// fp16 rows rather than a second decode.
+static const int64_t RK_PRESCALE_MAX_K = 65504;   // fp16's largest finite value
+
+// Does this op declare an accumulator below F16, so its fp16 routes take the pre-scale?
+// Defined with rocket_prec_declines, which decides which such ops are claimed at all.
+static bool rocket_op_prescale(const ggml_tensor * op);
+
+// Does rk_weight_row_f32 have a decoder for this type?
+static bool rk_weight_decodable(ggml_type t) {
+    if (t == GGML_TYPE_F32 || t == GGML_TYPE_F16 || t == GGML_TYPE_BF16) return true;
+    if (!ggml_is_quantized(t)) return false;
+    const ggml_type_traits * tr = ggml_get_type_traits(t);
+    return tr && tr->to_float;
+}
+
+// Row n of a row-major [N,K] weight of type t, decoded to f32 with ggml's own converters (the
+// values the CPU backend reads). The caller has checked rk_weight_decodable.
+static inline void rk_weight_row_f32(const void * B_src, ggml_type t, int64_t n, int64_t K,
+                                     float * frow) {
+    if (t == GGML_TYPE_F32) {
+        memcpy(frow, (const float *)B_src + n * K, (size_t)K * sizeof(float));
+    } else if (t == GGML_TYPE_F16) {
+        rk_f16_to_f32_row((const ggml_fp16_t *)B_src + n * K, frow, K);
+    } else if (t == GGML_TYPE_BF16) {
+        ggml_bf16_to_fp32_row((const ggml_bf16_t *)B_src + n * K, frow, K);
+    } else {
+        ggml_get_type_traits(t)->to_float((const char *)B_src + (size_t)n * ggml_row_size(t, K),
+                                          frow, K);
+    }
+}
+
+// Multiply K fp16 values by f in place, through fp32. Exact when f is a power of two and the
+// result stays in fp16's normal range; below it the result rounds as any fp16 subnormal does.
+static inline void rk_fp16_row_scale(ggml_fp16_t * d, int64_t K, float f) {
+    int64_t k = 0;
+#ifdef ROCKET_NEON_FP16
+    const float32x4_t vf = vdupq_n_f32(f);
+    __fp16 * dh = (__fp16 *)d;
+    for (; k + 4 <= K; k += 4)
+        vst1_f16(dh + k, vcvt_f16_f32(vmulq_f32(vcvt_f32_f16(vld1_f16(dh + k)), vf)));
+#endif
+    for (; k < K; k++) d[k] = ggml_fp32_to_fp16(ggml_fp16_to_fp32(d[k]) * f);
+}
+
+// Convert a row-major [N,K] weight of any decodable type, F16 included, to fp16 as
+// B16 = B * 2^-pow2, with *pow2 chosen so the slice's largest finite magnitude lands in
+// [0.5, 1). Returns false for a type with no decoder. Rows fan across the persistent dequant
+// pool like rocket_weight_to_fp16's, and each pass is bit-identical to a serial one (disjoint
+// rows, no cross-row state). An all-zero slice comes back with *pow2 = 0.
+//
+// A non-finite element is not counted toward the maximum: an inf or NaN stays what it is under
+// any power of two, and the row's finite values still take the slice's scale.
+static bool rocket_weight_to_fp16_pow2(const void * B_src, ggml_type t, int64_t N, int64_t K,
+                                       ggml_fp16_t * B16, int * pow2) {
+    if (!rk_weight_decodable(t)) return false;
+    // A row's own exponent e: its largest finite magnitude is in [0.5, 1) * 2^e. INT_MIN marks
+    // a row with no finite nonzero value, which no scale changes.
+    std::vector<int> rexp((size_t)N, INT_MIN);
+    auto cvt_rows = [&](int64_t n0, int64_t n1) {
+        std::vector<float> frow((size_t)K);
+        for (int64_t n = n0; n < n1; n++) {
+            rk_weight_row_f32(B_src, t, n, K, frow.data());
+            float amax = 0.0f;
+            for (int64_t k = 0; k < K; k++) {
+                const float v = fabsf(frow[k]);
+                if (v > amax && v < INFINITY) amax = v;      // a NaN compares false too
+            }
+            int e = 0;
+            if (amax > 0.0f) {
+                frexpf(amax, &e);
+                // An f32-subnormal maximum would ask for 2^-e past f32's range, so the scale
+                // stops at 2^126; such a row then sits below 1 without reaching 0.5.
+                if (e < -126) e = -126;
+                const float f = ldexpf(1.0f, -e);
+                for (int64_t k = 0; k < K; k++) frow[k] *= f;
+                rexp[(size_t)n] = e;
+            }
+            rk_f32_to_f16_row(frow.data(), B16 + n * K, K);
+        }
+    };
+    const int nthr = rocket_dequant_threads();
+    const bool serial = N < 64 || nthr <= 1;
+    auto fan = [&](const std::function<void(int64_t, int64_t)> & job) {
+        if (serial) { job(0, N); return; }
+        rocket_dequant_pool & pool = rocket_get_dequant_pool();
+        const int64_t per = (N + pool.size() - 1) / pool.size();
+        pool.run([&](int i) {
+            const int64_t n0 = (int64_t)i * per, n1 = n0 + per > N ? N : n0 + per;
+            if (n0 < n1) job(n0, n1);
+        });
+    };
+    fan(cvt_rows);
+
+    int emax = INT_MIN;
+    for (int64_t n = 0; n < N; n++) if (rexp[(size_t)n] > emax) emax = rexp[(size_t)n];
+    if (emax == INT_MIN) { *pow2 = 0; return true; }      // nothing finite and nonzero
+    fan([&](int64_t n0, int64_t n1) {
+        for (int64_t n = n0; n < n1; n++) {
+            const int e = rexp[(size_t)n];
+            if (e != INT_MIN && e < emax) rk_fp16_row_scale(B16 + n * K, K, ldexpf(1.0f, e - emax));
+        }
+    });
+    *pow2 = emax;
+    return true;
+}
+
+// Multiply a slice's 2^pow2 back into the per-row factors its unpack applies. Exact: a power of
+// two, on fp32 factors far inside fp32's range.
+static inline void rk_fold_pow2(float * scales, int64_t M, int pow2) {
+    if (pow2 == 0) return;
+    for (int64_t m = 0; m < M; m++) scales[m] = ldexpf(scales[m], pow2);
+}
+
 // The fp32 sibling, for the bf16 datapath: its matmul entry takes fp32 and truncates to
 // bf16 on the scatter, so this is the form that route needs. Same fan-out and the same
 // bit-identical-to-serial argument (disjoint output rows, no cross-row state). Only the
@@ -3735,7 +4455,7 @@ static void rk_weight_to_fp32(const void * B_src, ggml_type t,
     auto cvt_rows = [&](int64_t n0, int64_t n1) {
         const size_t o = (size_t)n0 * K, n = (size_t)(n1 - n0) * K;
         if      (t == GGML_TYPE_BF16) ggml_bf16_to_fp32_row((const ggml_bf16_t *)B_src + o, Bf + o, n);
-        else if (t == GGML_TYPE_F16)  ggml_fp16_to_fp32_row((const ggml_fp16_t *)B_src + o, Bf + o, n);
+        else if (t == GGML_TYPE_F16)  rk_f16_to_f32_row((const ggml_fp16_t *)B_src + o, Bf + o, n);
         else                          memcpy(Bf + o, (const float *)B_src + o, n * sizeof(float));
     };
     const int nthr = rocket_dequant_threads();
@@ -3920,9 +4640,18 @@ static void rocket_trace(const ggml_tensor * dst, const char * path) {
 // tensor (the whole tensor when it is smaller than that), mixed with its byte size and type.
 // Sixteen cache lines per call, so it is cheap enough for the per-op key, and it changes when
 // a weight is replaced; a weight changed only between the windows keeps its fingerprint.
+//
+// A weight ggml-cpu repacked is sampled from its registered original bytes (see the
+// repacked-weight sources), never from t->data: supports_op sees data at the repacked copy and
+// graph_compute sees it pointed at the original, and the MoE pre-flight takes the key in the
+// first and claims it in the second. Sampling data would make those two keys, and the stack
+// reserved in supports_op would never be claimed. test-rocket-internals checks they are one.
+static bool rocket_tensor_needs_source(const ggml_tensor * t);
+static const void * rocket_tensor_source(const ggml_tensor * t);
 static uint64_t rocket_weight_fingerprint(const ggml_tensor * t) {
     const size_t n = ggml_nbytes(t);
-    const unsigned char * p = (const unsigned char *)t->data;
+    const void * src = rocket_tensor_needs_source(t) ? rocket_tensor_source(t) : nullptr;
+    const unsigned char * p = (const unsigned char *)(src ? src : t->data);
     uint64_t h = 0x9E3779B97F4A7C15ULL ^ (uint64_t)n ^ ((uint64_t)t->type << 56);
     auto mix = [&h](uint64_t x) { h ^= x; h *= 0xff51afd7ed558ccdULL; h ^= h >> 33; };
     auto span = [&](size_t off, size_t len) {
@@ -4024,51 +4753,61 @@ static bool rocket_prepack_madvise_on(void) {
     static const int v = rocket_knob_int("ROCKET_PREPACK_MADVISE", 0);
     return v > 0;
 }
-// True if `addr` lies in a FILE-BACKED mapping (a real backing file with a non-zero
-// inode in /proc/self/maps), as opposed to anonymous memory. MADV_DONTNEED on a
-// file-backed clean page drops it harmlessly (a later read re-faults from the file);
-// on an ANONYMOUS page (e.g. a --no-mmap model copied into a malloc'd buffer) it
-// zero-fills on next touch -> silent weight corruption. Conservative: any parse
-// failure or "addr not found" returns false (skip the madvise).
-static bool rocket_addr_is_file_backed(const void * addr) {
-    const uintptr_t a = (uintptr_t)addr;
+// True if every byte of [beg, end) lies in READ-ONLY FILE-BACKED mappings (a real backing file
+// with a non-zero inode in /proc/self/maps), as opposed to anonymous memory. MADV_DONTNEED on a
+// file-backed clean page drops it harmlessly (a later read re-faults from the file). Two kinds
+// of page it must never reach:
+//   - an ANONYMOUS page (e.g. a --no-mmap model copied into a malloc'd buffer) zero-fills on
+//     next touch -> silent weight corruption;
+//   - a WRITABLE private file page may hold a copy-on-write modification, which is discarded
+//     and reverts to the file's contents.
+// The whole range is checked, because a range can start in the GGUF's mapping and end past it.
+// It may cross from one such mapping to the next (an mprotect or madvise splits a mapping in
+// two), but not a gap. Conservative: any parse failure returns false (skip the madvise).
+static bool rocket_range_is_ro_file_backed(uintptr_t beg, uintptr_t end) {
+    if (end <= beg) return false;
     FILE * f = fopen("/proc/self/maps", "r");
     if (!f) return false;
     char line[512];
-    bool file_backed = false;
-    while (fgets(line, sizeof(line), f)) {
-        uintptr_t lo = 0, hi = 0; unsigned long inode = 0;
-        // format: lo-hi perms offset dev:dev inode  pathname
-        if (sscanf(line, "%lx-%lx %*s %*s %*s %lu", &lo, &hi, &inode) == 3
-            && a >= lo && a < hi) {
-            file_backed = (inode != 0);   // anonymous mappings report inode 0
-            break;
-        }
+    uintptr_t cur = beg;                          // everything below cur is covered
+    bool at_line_start = true;                    // a path longer than line[] spans two reads
+    while (cur < end && fgets(line, sizeof(line), f)) {
+        const bool first = at_line_start;
+        at_line_start = strchr(line, '\n') != NULL;
+        if (!first) continue;
+        unsigned long lo = 0, hi = 0, inode = 0;
+        char perms[5] = { 0 };
+        // format: lo-hi perms offset dev:dev inode  pathname, ascending and disjoint
+        if (sscanf(line, "%lx-%lx %4s %*s %*s %lu", &lo, &hi, perms, &inode) != 4) break;
+        if (hi <= cur) continue;
+        if (lo > cur) break;                      // a gap: part of the range is not mapped
+        if (inode == 0 || perms[1] == 'w') break; // anonymous mappings report inode 0
+        cur = hi;
     }
     fclose(f);
-    return file_backed;
+    return cur >= end;
 }
 
 // Drop only whole pages fully inside [ptr, ptr+len) -- round the start UP and the end
 // DOWN to page boundaries -- so a page shared with an adjacent tensor is never
 // discarded. Returns the bytes actually dropped (0 on a sub-page weight or failure).
-// Refuses to discard a non-file-backed (anonymous) mapping: under --no-mmap the model
+// Refuses to discard anything but read-only file-backed pages: under --no-mmap the model
 // is copied into anonymous RAM, where MADV_DONTNEED would zero-fill the weights.
 static size_t rocket_madvise_dontneed(const void * ptr, size_t len) {
-    if (!rocket_addr_is_file_backed(ptr)) {
-        static std::atomic<bool> warned{false};
-        if (!warned.exchange(true)) {
-            GGML_LOG_WARN("%s: ROCKET_PREPACK_MADVISE is set but the weight source is not "
-                          "file-backed (e.g. --no-mmap) -- skipping reclaim; dropping these "
-                          "anonymous pages would zero-fill the weights.\n", __func__);
-        }
-        return 0;
-    }
     const size_t pg = (size_t)sysconf(_SC_PAGESIZE);
     const uintptr_t a   = (uintptr_t)ptr;
     const uintptr_t beg = (a + pg - 1) & ~(uintptr_t)(pg - 1);   // first full page
     const uintptr_t end = (a + len)    & ~(uintptr_t)(pg - 1);   // last full-page bound
     if (end <= beg) return 0;
+    if (!rocket_range_is_ro_file_backed(beg, end)) {
+        static std::atomic<bool> warned{false};
+        if (!warned.exchange(true)) {
+            GGML_LOG_WARN("%s: ROCKET_PREPACK_MADVISE is set but the weight source is not a "
+                          "read-only file mapping (e.g. --no-mmap) -- skipping reclaim; dropping "
+                          "anonymous pages would zero-fill the weights.\n", __func__);
+        }
+        return 0;
+    }
     if (madvise((void *)beg, (size_t)(end - beg), MADV_DONTNEED) != 0) return 0;
     return (size_t)(end - beg);
 }
@@ -4111,40 +4850,48 @@ static int ggml_backend_rocket_mul_mat_prepacked(
     // under its own name would hold the same weight twice, permanently (see
     // wcache_fused_members); the streaming fallback is correct and costs only a per-call packB.
     if (ctx->wcache_fused_members.count(key)) return -1;
-    // Build (pack + cache + madvise) the resident weight, planning its tile layout at pack_m.
-    // Returns the weight, or nullptr if the NPU's 32-bit IOVA window is full / over budget --
-    // in which case the caller streams this weight via the per-call mt path. Once the window
-    // fills (a prior pack failed), dev_resident_full latches so new weights stop trying (those
-    // allocs would fail too and could starve the mt fallback); already-resident weights keep working.
-    // Packs from b_src (fp16 [N,K]) -- src0->data for an F16 weight (zero-copy), or a
-    // transient dequant buffer for a quantized one (ROCKET_QUANT_RESIDENT). The resident
-    // BO becomes the only persistent fp16 copy, so the dequant buffer can be freed after.
-    auto build_resident = [&](int pack_m, const ggml_fp16_t * b_src) -> rocket_weights * {
-        if (ctx->dev_resident_full) return nullptr;
-        const size_t est = (size_t)N * K * sizeof(ggml_fp16_t);   // resident weight bytes (M-independent)
+    // May this weight become resident? Asked BEFORE its fp16 form is built, because a declined
+    // weight is streamed, and the streaming path builds that form itself: a decline discovered after
+    // the dequant would pay it twice on every micro-batch. With one weight in ten resident that read
+    // 0.65x the streamed default on Qwen3.6-27B Q4_K_M, with no disk reads [HW sweep 2026-11-30].
+    // Once the window fills (a prior pack failed), dev_resident_full latches so new weights stop
+    // trying (those allocs would fail too and could starve the streaming path); already-resident
+    // weights keep working.
+    const size_t est = (size_t)N * K * sizeof(ggml_fp16_t);   // resident weight bytes (M-independent)
+    auto resident_admits = [&]() -> bool {
+        if (ctx->dev_resident_full) return false;
         if (ctx->cache_budget && ctx->resident_bytes + est > ctx->cache_budget) {
             rk_f16_stop(ctx, "the %zuMB resident-weight budget would not hold the next %zuMB weight",
                         ctx->cache_budget >> 20, est >> 20);
-            return nullptr;                   // over budget -> per-call mt path (frees per call)
+            return false;                     // over budget -> per-call path (frees per call)
         }
         // Runtime OOM guard (no swap): if free RAM has fallen to the reserve floor, stop making
         // weights resident and stream the rest. The static byte budget is sized from init-time
         // MemAvailable, which counts the not-yet-faulted (reclaimable) GGUF pages as free -- but an
         // F16 resident tile DUPLICATES its still-mapped GGUF weight, so a model that does not fit
         // ~2x can approach the ceiling before the byte budget trips. This latch stops it first.
-        if (ctx->resident_floor_bytes) {
+        if (const size_t floor_b = rk_resident_floor(ctx, src0)) {
             const size_t avail = rocket_meminfo_bytes("MemAvailable");
-            if (avail && avail < ctx->resident_floor_bytes) {
+            if (avail && avail < floor_b) {
                 ctx->dev_resident_full = true;   // latch: the rest streams (per-call mt)
                 rk_f16_stop(ctx, "MemAvailable %zuMB fell below the %zuMB reserve floor",
-                            avail >> 20, ctx->resident_floor_bytes >> 20);
+                            avail >> 20, floor_b >> 20);
                 if (rocket_debug_on())
                     GGML_LOG_DEBUG("[prepack] MemAvailable %zuMB < floor %zuMB at resident=%zuMB"
                             " -> streaming remaining weights\n",
-                            avail >> 20, ctx->resident_floor_bytes >> 20, ctx->resident_bytes >> 20);
-                return nullptr;
+                            avail >> 20, floor_b >> 20, ctx->resident_bytes >> 20);
+                return false;
             }
         }
+        return true;
+    };
+    // Build (pack + cache + madvise) an admitted weight, planning its tile layout at pack_m.
+    // Returns the weight, or nullptr if the NPU's 32-bit IOVA window is full, in which case the
+    // caller streams this weight. Packs from b_src (fp16 [N,K]) -- src0->data for an F16 weight
+    // (zero-copy), or a transient dequant buffer for a quantized one (ROCKET_QUANT_RESIDENT). The
+    // resident BO becomes the only persistent fp16 copy, so the dequant buffer can be freed after.
+    auto build_resident = [&](int pack_m, const ggml_fp16_t * b_src,
+                              int pow2, bool prescaled) -> rocket_weights * {
         rocket_weights * nw = rocket_weights_pack(ctx->dev, pack_m, K, N,
                                 reinterpret_cast<const _Float16 *>(b_src));
         if (!nw) {                            // IOVA/alloc exhausted: latch + stream the rest
@@ -4158,7 +4905,7 @@ static int ggml_backend_rocket_mul_mat_prepacked(
         // nw holds NPU BOs; free it if the cache insert (rehash / key copy) throws
         // before the map takes ownership. Dismissed once the insert has succeeded.
         rocketraii::scope_guard nw_guard([&] { rocket_weights_free(ctx->dev, nw); });
-        ctx->wcache[key] = { nw, pack_m, K, N, est };
+        ctx->wcache[key] = { nw, pack_m, K, N, est, pow2, prescaled };
         nw_guard.dismiss();
         ctx->resident_bytes += est;
         rk_f16_mark_resident(ctx, key);
@@ -4185,13 +4932,21 @@ static int ggml_backend_rocket_mul_mat_prepacked(
     // no re-pack thrash on mixed-length workloads — a later big prefill makes it resident on its
     // first >= max_tile call, and a smaller M against an already-resident weight returns -2 and
     // streams (leaving the resident weight intact for the big prefills).
-    const int max_tile = rocket_hw_current()->max_tile;
+    //
+    // An op that declares an accumulator below F16 needs the copy packed under the power-of-two
+    // pre-scale (rocket_weight_to_fp16_pow2). A copy packed without it is re-packed under it,
+    // as a shape change is, and from then on serves every op: the pre-scale is folded back at
+    // the unpack whoever reads it.
+    const int  max_tile = rocket_hw_current()->max_tile;
+    const bool prescale = rocket_op_prescale(dst);
+    int        w_pow2   = 0;                  // the resident copy holds the weight * 2^-w_pow2
     rocket_weights * w = nullptr;
     auto it = ctx->wcache.find(key);
     if (it != ctx->wcache.end()) {
-        if (it->second.K == K && it->second.N == N) {
-            w = it->second.w;
-        } else {                              // same buffer, different shape: re-pack
+        if (it->second.K == K && it->second.N == N && (!prescale || it->second.prescaled)) {
+            w      = it->second.w;
+            w_pow2 = it->second.pow2;
+        } else {                              // different shape, or not pre-scaled: re-pack
             rocket_ctx * dev = ctx->dev;
             rk_cache_evict(ctx->wcache, it, ctx->resident_bytes,
                            [dev](rocket_weight_entry & e) { rocket_weights_free(dev, e.w); });
@@ -4203,10 +4958,20 @@ static int ggml_backend_rocket_mul_mat_prepacked(
         // to say so. A small one-shot M is the one reason that is not a capacity decline, so it
         // does not latch a stop reason -- and if the weight is later seen at M >= max_tile it
         // goes resident and leaves the streamed set.
-        if (Mp < max_tile) { rk_f16_mark_streamed(ctx, key); return -1; }   // no resident pack
+        if (Mp < max_tile || !resident_admits()) { rk_f16_mark_streamed(ctx, key); return -1; }
         const ggml_fp16_t * b_src;
         std::vector<ggml_fp16_t> b_dq;                    // transient dequant buffer (quant only)
-        if (ggml_is_quantized(src0->type)) {
+        int pow2 = 0;
+        if (prescale) {
+            // Decoded once under the pre-scale, F16 included, so the resident copy is bounded
+            // below 1 and the op's every fp16 intermediate by K.
+            b_dq.resize((size_t)N * K);
+            if (!rocket_weight_to_fp16_pow2(src0->data, src0->type, N, K, b_dq.data(), &pow2)) {
+                rk_f16_mark_streamed(ctx, key);
+                return -1;                                // undecodable type -> caller falls back
+            }
+            b_src = b_dq.data();
+        } else if (ggml_is_quantized(src0->type)) {
             // ROCKET_QUANT_RESIDENT: dequant the quantized weight to fp16 ONCE here (cache
             // miss). rocket_weights_pack copies it into the resident BOs, after which b_dq is
             // freed -- so prefill pays neither the per-call dequant nor the per-call packB the
@@ -4220,21 +4985,23 @@ static int ggml_backend_rocket_mul_mat_prepacked(
         } else {
             b_src = (const ggml_fp16_t *)src0->data;      // F16 zero-copy (the original path)
         }
-        if (!(w = build_resident(Mp, b_src))) {          // window full / over budget -> mt path
+        if (!(w = build_resident(Mp, b_src, pow2, prescale))) {   // IOVA window full -> streams
             rk_f16_mark_streamed(ctx, key);
             return -1;
         }
+        w_pow2 = pow2;
     }
 
     // Reused context scratch (see rk_scratch); A16's pad rows are cleared by the packer.
     float       * scales = rk_scratch(ctx->scratch_scales, (size_t)M);
-    ggml_fp16_t * C16    = rk_scratch(ctx->scratch_C16, (size_t)Mp * N);
-    ggml_fp16_t * A16    = rocket_pack_activations_scratch(ctx->scratch_A16,
-                               (const float *)src1->data, M, Mp, K, scales);
+    ggml_fp16_t * A16    = rk_fp16_act(ctx, src1, M, Mp, K, scales);
+    rk_fold_pow2(scales, M, w_pow2);
 
-    int rc = rocket_matmul_fp16_prepacked(ctx->dev, Mp, K, N,
-                reinterpret_cast<const _Float16 *>(A16),
-                reinterpret_cast<_Float16 *>(C16), w);
+    // The driver writes dst itself, each element unscaled as it is read out of the NPU's cube. A
+    // failed call can leave dst partly written; every route the caller falls back to rewrites it.
+    const rocket_f32_dst out = { (float *)dst->data, N, (size_t)N };
+    int rc = rocket_matmul_fp16_prepacked_f32(ctx->dev, Mp, K, N,
+                reinterpret_cast<const _Float16 *>(A16), &out, 1, (int)M, scales, w);
     rk_breaker_note(ctx->brk_f16res, rc, "fp16 resident");
 
     if (rc != 0) {
@@ -4261,8 +5028,11 @@ static int ggml_backend_rocket_mul_mat_prepacked(
     // driver call diverges from the validated mt call on real inputs. F16-only:
     // a quantized resident weight (ROCKET_QUANT_RESIDENT) has no fp16 src0->data to
     // re-pack from (the dequant buffer was freed after the resident pack).
-    if (getenv("ROCKET_AB") && !ggml_is_quantized(src0->type)) {
-        std::vector<ggml_fp16_t> Cmt((size_t)Mp * N);
+    if (getenv("ROCKET_AB") && !ggml_is_quantized(src0->type) && w_pow2 == 0) {
+        std::vector<ggml_fp16_t> Cmt((size_t)Mp * N), Cpp((size_t)Mp * N);
+        ggml_fp16_t * C16 = Cpp.data();
+        rocket_matmul_fp16_prepacked(ctx->dev, Mp, K, N, reinterpret_cast<const _Float16 *>(A16),
+                                     reinterpret_cast<_Float16 *>(C16), w);
         rocket_matmul_fp16_mt(Mp, (int)K, (int)N,
             reinterpret_cast<const _Float16 *>(A16),
             reinterpret_cast<const _Float16 *>(src0->data),
@@ -4308,8 +5078,6 @@ static int ggml_backend_rocket_mul_mat_prepacked(
         }
     }
 #endif // ROCKET_DIAGNOSTICS
-
-    rocket_unpack_output(C16, (float *)dst->data, M, N, scales);
     return 0;
 }
 
@@ -4339,27 +5107,24 @@ static void ggml_backend_rocket_mul_mat(ggml_backend_rocket_context * ctx, ggml_
     const int64_t N  = src0->ne[1];
     const int64_t M  = src1->ne[1];
 
-    // One-time hint: quantized weights run the per-microbatch dequant path, so a
-    // small micro-batch pays the dequant more often. RESIDENCY LEADS, and unstacked:
-    // on seven of seven models measured both ways (2.2-11.9 B, three rotated passes
-    // each) ROCKET_QUANT_RESIDENT=auto at the DEFAULT -ub reads 1.35-1.75x, against
-    // 1.00-1.66x for the same flag stacked on -b 2048 -ub 2048. There is no size above
-    // which stacking wins, and PARTIAL residency does not break the rule either: on the
-    // one model that places only part of its weights the unstacked form also buys 9-13
-    // points more residency, because -b 2048 -ub 2048 spends that RAM on compute buffers
-    // before the reserve floor stops placement. So -ub 2048 is named second and as the
-    // fallback for a model whose fp16 image does not fit at all. Its own lever is
-    // 0.91-1.53x over eleven models and negative on two, so the hint promises no ratio.
-    if (ggml_is_quantized(src0->type) && M < 2048) {
+    // One-time hint, where residency is off: a streamed quantized weight is dequantized on every
+    // micro-batch. Residency is an opt-in because it trades RAM for speed, so the line names the cost
+    // and the budget form beside the gain. Over six dense Q4_K_M models of 2-9 B,
+    // ROCKET_QUANT_RESIDENT=auto at the default -ub reads 1.40-1.57x the streamed default at pp512 and
+    // its fp16 copy is 2.4-2.8x the file. -b 2048 -ub 2048 without residency reads 1.08-1.33x on nine
+    // models of 2-27 B and 0.93x on the 0.8B, and costs no residency RAM [HW sweep 2026-11-29/30, RK1,
+    // SPLL programmed, llama.cpp b11539].
+    if (ggml_is_quantized(src0->type) && M < 2048 && !rocket_quant_resident_on()) {
         static std::atomic<bool> ub_hinted{false};
         if (!ub_hinted.exchange(true)) {
             // Emitted on the rocket_log channel (not GGML_LOG_*) so ROCKET_LOG_STDERR
             // can surface it even when the host silences ggml (e.g. llama-bench).
-            ROCKET_LOGI("[rocket] quantized prefill re-dequantizes per micro-batch at this "
-                        "-ub. ROCKET_QUANT_RESIDENT=auto removes it outright if the fp16 "
-                        "image fits RAM -- set it at this -ub, do NOT stack -ub 2048 on it. "
-                        "If it does not fit, -b 2048 -ub 2048 amortizes the dequant instead "
-                        "(model-dependent, a loss on some small models)\n");
+            ROCKET_LOGI("[rocket] quantized weights are streamed: dequantized on every micro-batch, "
+                        "with no RAM beyond the file. ROCKET_QUANT_RESIDENT=auto holds an fp16 copy of "
+                        "them instead, 1.4-1.6x the prefill at 2-9 B for about 2.4-2.8x a Q4_K_M file "
+                        "in RAM. ROCKET_QUANT_RESIDENT=<MB> caps that copy where other processes need "
+                        "the RAM. Without it, -b 2048 -ub 2048 amortizes the dequant (1.1-1.3x at "
+                        "2-27 B, a loss at 0.8 B)\n");
         }
     }
 
@@ -4520,10 +5285,12 @@ static void ggml_backend_rocket_mul_mat(ggml_backend_rocket_context * ctx, ggml_
 
     const int64_t Mp = rocket_pad_m((int)M);   // pad rows to a multiple of 4
     // All reused context scratch (see rk_scratch). A16's pad rows are cleared per call by
-    // rocket_pack_activations_scratch; C16 and B16 are fully written before they are read.
+    // rk_fp16_act; C16 and B16 are fully written before they are read.
     float       * scales = rk_scratch(ctx->scratch_scales, (size_t)M);   // per-row activation scale
-    ggml_fp16_t * C16    = rk_scratch(ctx->scratch_C16, (size_t)Mp * N);
-    const bool b_is_f16 = (src0->type == GGML_TYPE_F16);
+    // An op declaring an accumulator below F16 takes every weight through the power-of-two
+    // pre-scale, F16 included (see rocket_weight_to_fp16_pow2), so it never reads one zero-copy.
+    const bool prescale = rocket_op_prescale(dst);
+    const bool b_is_f16 = (src0->type == GGML_TYPE_F16) && !prescale;
     ggml_fp16_t * B16 = nullptr;             // used when weights are F32 / BF16 / quantized;
                                              // allocated at the point of use below, so a run
                                              // whose weights are all dequant-cached never
@@ -4536,8 +5303,9 @@ static void ggml_backend_rocket_mul_mat(ggml_backend_rocket_context * ctx, ggml_
             char       * C_dst = (char *)dst->data + i3 * nb3 + i2 * nb2;
 
             // A (input, F32) -> per-row scaled fp16 [Mp,K] (pad rows M..Mp-1 cleared)
-            ggml_fp16_t * A16 = rocket_pack_activations_scratch(ctx->scratch_A16,
-                                    (const float *)A_src, M, Mp, K, scales);
+            ggml_fp16_t * A16 = (ne12 == 1 && ne13 == 1)
+                ? rk_fp16_act(ctx, src1, M, (int)Mp, K, scales)
+                : rk_fp16_act_slice(ctx, (const float *)A_src, M, Mp, K, scales);
 
             // B (weights) -> fp16 [N,K]. F16 is zero-copy; F32 / BF16 / quantized
             // (Q8_0 / Q4_K / ...) are dequantized transiently into B16 -- the
@@ -4547,6 +5315,7 @@ static void ggml_backend_rocket_mul_mat(ggml_backend_rocket_context * ctx, ggml_
             // gated the decodable types, so a false return here is a defensive CPU
             // fallback rather than the expected path.
             const ggml_fp16_t * Bp;
+            int w_pow2 = 0;                       // Bp holds this slice's weight * 2^-w_pow2
             if (b_is_f16) {
                 Bp = (const ggml_fp16_t *)B_src;
             } else {
@@ -4562,9 +5331,13 @@ static void ggml_backend_rocket_mul_mat(ggml_backend_rocket_context * ctx, ggml_
                     && ne02 == 1 && ne03 == 1 && src0->op == GGML_OP_NONE;
                 const std::string dqkey = dq_op_ok ? rocket_weight_key(src0) : std::string();
                 auto dqit = dqkey.empty() ? ctx->dq_wcache.end() : ctx->dq_wcache.find(dqkey);
-                if (dqit != ctx->dq_wcache.end() && dqit->second.N == N && dqit->second.K == K) {
+                // A held form decoded without the pre-scale cannot serve an op that needs it;
+                // it is refilled under it, as a stale shape is.
+                if (dqit != ctx->dq_wcache.end() && dqit->second.N == N && dqit->second.K == K
+                    && (!prescale || dqit->second.prescaled)) {
                     ctx->dq_hit_calls++;
-                    Bp = dqit->second.B16.data();
+                    Bp     = dqit->second.B16.data();
+                    w_pow2 = dqit->second.pow2;
                 } else {
                     const bool wprof = rocket_convprof_on();
                     const double wt0 = wprof ? rocket_now_ms() : 0.0;
@@ -4572,6 +5345,7 @@ static void ggml_backend_rocket_mul_mat(ggml_backend_rocket_context * ctx, ggml_
                     const bool admit = !dqkey.empty()
                         && ctx->dq_resident_bytes + est <= ctx->dq_cache_budget;
                     ggml_fp16_t * Bdst;
+                    rocket_dq_weight * held = nullptr;
                     if (admit) {
                         // Present-at-a-stale-shape: uncharge and drop before re-filling.
                         rk_cache_evict(ctx->dq_wcache, dqit, ctx->dq_resident_bytes,
@@ -4582,13 +5356,17 @@ static void ggml_backend_rocket_mul_mat(ggml_backend_rocket_context * ctx, ggml_
                         ctx->dq_resident_bytes += est;
                         ctx->dq_fill_calls++;
                         Bdst = slot.B16.data();
+                        held = &slot;
                     } else {
                         if (ctx->dq_cache_budget) ctx->dq_stream_calls++;
                         B16 = rk_scratch(ctx->scratch_B16, (size_t)N * K);
                         Bdst = B16;
                     }
-                    const bool ok = rocket_weight_to_fp16(B_src, src0->type, N, K, Bdst);
+                    const bool ok = prescale
+                        ? rocket_weight_to_fp16_pow2(B_src, src0->type, N, K, Bdst, &w_pow2)
+                        : rocket_weight_to_fp16(B_src, src0->type, N, K, Bdst);
                     if (wprof) rocket_convprof_add_dequant(rocket_now_ms() - wt0, (double)N * K);
+                    if (ok && held) { held->pow2 = w_pow2; held->prescaled = prescale; }
                     if (ok) {
                         Bp = Bdst;
                     } else {
@@ -4604,36 +5382,13 @@ static void ggml_backend_rocket_mul_mat(ggml_backend_rocket_context * ctx, ggml_
                 }
             }
 
-            // Prefer the streaming context (persistent fds + per-shape resident
-            // scratch BOs, B re-packed per call). It also shares the A-pack across
-            // workers. On miss (disabled, cache full, or driver error) drop to the
-            // per-call mt path; on its failure, to a CPU matmul.
-            static const int no_stream = rocket_knob_int("ROCKET_NO_STREAM", 0);
-
-            int rc = -1;
-            if (!no_stream && !ctx->stream_failed && rk_breaker_allow(ctx->brk_stream)) {
-                if (!ctx->stream) {
-                    ctx->stream = rocket_stream_create(ctx->n_threads);
-                    if (!ctx->stream) ctx->stream_failed = true;
-                }
-                if (ctx->stream) {
-                    rc = rocket_matmul_fp16_stream(ctx->stream, (int)Mp, (int)K, (int)N,
-                            reinterpret_cast<const _Float16 *>(A16),
-                            reinterpret_cast<const _Float16 *>(Bp),
-                            reinterpret_cast<_Float16 *>(C16));
-                    rk_breaker_note(ctx->brk_stream, rc, "fp16 stream");
-                }
-            }
+            // dst[M,N] f32, undoing the per-row activation scale and the weight's pre-scale as
+            // the result is read back. `scales` is rewritten by the next slice's pack, so the
+            // fold is per slice.
+            rk_fold_pow2(scales, M, w_pow2);
             bool tried_mt = false;
-            if (rc != 0 && rk_breaker_allow(ctx->brk_mt)) {
-                tried_mt = true;
-                rc = rocket_matmul_fp16_mt((int)Mp, (int)K, (int)N,
-                        reinterpret_cast<const _Float16 *>(A16),
-                        reinterpret_cast<const _Float16 *>(Bp),
-                        reinterpret_cast<_Float16 *>(C16),
-                        ctx->n_threads);
-                rk_breaker_note(ctx->brk_mt, rc, "fp16 per-call");
-            }
+            const int rc = rk_fp16_gemm_f32(ctx, (int)Mp, (int)K, (int)N, A16, Bp, (float *)C_dst,
+                                            M, scales, &tried_mt);
             if (rc != 0) {
                 // Don't abort the process: degrade this slice to a correct CPU
                 // matmul so llama.cpp/whisper.cpp keep running. Computed
@@ -4648,9 +5403,6 @@ static void ggml_backend_rocket_mul_mat(ggml_backend_rocket_context * ctx, ggml_
                                         src0->type, (float *)C_dst, M, N, K);
                 continue;
             }
-
-            // C fp16 [M,N] -> dst F32, undoing the per-row activation scale
-            rocket_unpack_output(C16, (float *)C_dst, M, N, scales);
         }
     }
     rocket_mul_mat_post(ctx, dst, "mt");
@@ -4671,10 +5423,11 @@ static void ggml_backend_rocket_mul_mat(ggml_backend_rocket_context * ctx, ggml_
 // activation as a constant split input, so we just bucket the split's MUL_MATs by
 // src[1] and write each member's own dst -- no consumer rewiring, no hazards.
 //
-// Runs in the streaming regime only (K > 2048, see the fusable predicate below): streaming-
-// fused by default, or with ROCKET_F16_RESIDENT resident-fused under a composite per-group
-// cache key (ggml_backend_rocket_mul_mat_group_resident). The default K<=2048 prepacked
-// weights (whisper's encoder) are not fused. ROCKET_NO_FUSE=1 disables for clean A/B.
+// A group follows its members' route. Streamed F16 weights (K > 2048 by default) are
+// streaming-fused. Weights whose route is resident -- F16 at K <= 2048, F16 at any K under
+// ROCKET_F16_RESIDENT, quantized under ROCKET_QUANT_RESIDENT -- are resident-fused under a
+// composite per-group cache key (ggml_backend_rocket_mul_mat_group_resident). Streamed quantized
+// weights are not fused (see rocket_node_fusable). ROCKET_NO_FUSE=1 disables for clean A/B.
 // ---------------------------------------------------------------------------
 static bool rocket_fuse_on(void) {
     static const int v = [] {
@@ -4700,24 +5453,33 @@ static bool rocket_fuse_on(void) {
     return v > 0;
 }
 
-// A MUL_MAT we can fold into the combined stream matmul: a static F16 2D-weight
-// GEMM we already offload, in the streaming regime (K>2048, so it isn't on the
-// prepacked path). Mirrors the supports_op check; the shared-src1 grouping below
-// pairs these up. F32 weights are excluded (the fused driver entry takes _Float16).
+// Does this weight take the resident fp16 route, so that its group fuses into one resident
+// combined-N weight? A quantized weight does under ROCKET_QUANT_RESIDENT, an F16 one at K <= 2048
+// or under ROCKET_F16_RESIDENT. The knobs are the per-node dispatch's own (see
+// ggml_backend_rocket_mul_mat).
+static bool rocket_weight_route_resident(const ggml_tensor * w) {
+    static const int no_prepack = rocket_knob_int("ROCKET_NO_PREPACK", 0);
+    if (ggml_is_quantized(w->type)) return rocket_quant_resident_on();
+    return w->type == GGML_TYPE_F16 && (rocket_f16_resident_on() || (!no_prepack && w->ne[0] <= 2048));
+}
+
+// A MUL_MAT we can fold into one combined-N matmul: a static 2D-weight GEMM we already offload,
+// F16, or quantized on the resident route. Mirrors the supports_op check; the shared-src1
+// grouping below pairs these up. F32 weights are excluded (the fused driver entries take
+// _Float16), and so is an op that needs the weight pre-scale, which no fused path applies.
 //
-// Quantized weights are deliberately NOT fused: a quant-aware fused path (per-member
-// dequant into fp16 scratch, shared activation pack) is a consistent ~2.8% net LOSS on
-// quant pp2048 [HW sweep 2026-06-30, Qwen3.5-9B-Q4_K/Q8_0, interleaved clock-fair].
-// Quant prefill is dequant-bound, so fusion's only savings (one shared packA + one fewer
-// submit per group) are negligible next to dequanting each member's weight -- which
-// fusion does not reduce -- while the combined-N path adds host scratch overhead.
+// A streamed quantized weight is NOT fused: a quant-aware streaming-fused path (per-member
+// dequant into fp16 scratch, shared activation pack) was a consistent ~2.8% net LOSS on
+// quant pp2048 [HW sweep 2026-06-30, Qwen3.5-9B-Q4_K/Q8_0, interleaved clock-fair, before the
+// dequant's NEON conversion]. Its members share the activation's conversion through rk_fp16_act.
 static bool rocket_node_fusable(const ggml_tensor * op) {
     if (op->op != GGML_OP_MUL_MAT) return false;
     const ggml_tensor * a = op->src[0];   // weights
     const ggml_tensor * b = op->src[1];   // input (the shared activation)
     const int64_t K = a->ne[0], N = a->ne[1], M = b->ne[1];
     return a->op == GGML_OP_NONE
-        && a->type == GGML_TYPE_F16
+        && (a->type == GGML_TYPE_F16
+            || (ggml_is_quantized(a->type) && rocket_quant_resident_on() && !rocket_op_prescale(op)))
         && b->type == GGML_TYPE_F32
         && op->type == GGML_TYPE_F32
         && ggml_is_contiguous(a) && ggml_is_contiguous(b) && ggml_is_contiguous(op)
@@ -4725,8 +5487,12 @@ static bool rocket_node_fusable(const ggml_tensor * op) {
         && a->ne[2] == 1 && a->ne[3] == 1
         && b->ne[2] == 1 && b->ne[3] == 1
         && (K % 32 == 0) && (N % 16 == 0)
-        && K >= 64 && N >= 64 && M >= rocket_min_m()
-        && K > 2048;                       // streaming regime (not prepacked)
+        && K >= 64 && N >= 64 && M >= rocket_min_m();
+}
+// May these two fusable ops, which read one src1, be one group? Their weights must take the same
+// route: a group falls back as a unit, and only a streamed F16 weight has a streaming-fused path.
+static bool rocket_nodes_fuse_together(const ggml_tensor * x, const ggml_tensor * y) {
+    return rocket_weight_route_resident(x->src[0]) == rocket_weight_route_resident(y->src[0]);
 }
 
 // Resident-fused sibling (defined after this function); tried first when ROCKET_F16_RESIDENT
@@ -4736,7 +5502,7 @@ static int ggml_backend_rocket_mul_mat_group_resident(ggml_backend_rocket_contex
 
 // Run a group (>=2) of static-F16 MUL_MATs that share src1 as one fused matmul.
 // Returns 0 on success (every member's dst written); <0 to tell the caller to run
-// the members individually (NOTHING written, so fallback is clean). Members all
+// the members individually, which rewrites every dst. Members all
 // share src1 => identical M and K; only N (src0->ne[1]) differs, which is exactly
 // what we concatenate.
 static int ggml_backend_rocket_mul_mat_group(ggml_backend_rocket_context * ctx,
@@ -4749,11 +5515,15 @@ static int ggml_backend_rocket_mul_mat_group(ggml_backend_rocket_context * ctx,
     if (ctx->bf16_mode < 0) ctx->bf16_mode = rocket_knob_int("ROCKET_BF16", 0);
     if (ctx->bf16_mode) return -1;
 
-    // Resident-fused: with ROCKET_F16_RESIDENT on, pack the group into one resident
-    // combined-N weight (pack-once, reused across micro-batches/prefills). On decline (small
-    // one-shot M, over budget, IOVA/floor full) fall through to the streaming-fused path below.
-    if (rocket_f16_resident_on()) {
+    // Resident-fused: pack the group into one resident combined-N weight (pack-once, reused
+    // across micro-batches/prefills). On decline (small one-shot M, over budget, IOVA/floor
+    // full) a group of F16 weights at K > 2048 falls through to the streaming-fused path below.
+    // One with a quantized member, or at K <= 2048, runs its members one by one, as they ran
+    // before they were a group.
+    if (rocket_weight_route_resident(nodes[0]->src[0])) {
         if (ggml_backend_rocket_mul_mat_group_resident(ctx, nodes, ng) == 0) return 0;
+        for (int i = 0; i < ng; i++)
+            if (nodes[i]->src[0]->type != GGML_TYPE_F16 || nodes[i]->src[0]->ne[0] <= 2048) return -1;
     }
 
     // The streaming context drives the fused matmul; create it lazily (mirrors the
@@ -4772,36 +5542,26 @@ static int ggml_backend_rocket_mul_mat_group(ggml_backend_rocket_context * ctx,
     // Pack the shared activation ONCE (per-row scaled fp16; pad rows cleared). Reused
     // context scratch -- the group's buffers are the largest this backend touches.
     float       * scales = rk_scratch(ctx->scratch_scales, (size_t)M);
-    ggml_fp16_t * A16    = rocket_pack_activations_scratch(ctx->scratch_A16,
-                               (const float *)src1->data, M, Mp, K, scales);
+    ggml_fp16_t * A16    = rk_fp16_act(ctx, src1, M, Mp, K, scales);
 
     // Lay out the group's weights along the combined N.
     const _Float16 * Bs[ROCKET_MAX_FUSE];
     int              Ns[ROCKET_MAX_FUSE];
-    int64_t          Ntot = 0;
     for (int i = 0; i < ng; i++) {
         const ggml_tensor * w = nodes[i]->src[0];
         Bs[i] = reinterpret_cast<const _Float16 *>(w->data);
         Ns[i] = (int)w->ne[1];
-        Ntot += w->ne[1];
     }
 
-    ggml_fp16_t * C16 = rk_scratch(ctx->scratch_C16, (size_t)Mp * Ntot);
-    int rc = rocket_matmul_fp16_stream_fused(ctx->stream, Mp, (int)K, Bs, Ns, ng,
-                reinterpret_cast<const _Float16 *>(A16),
-                reinterpret_cast<_Float16 *>(C16));
-    rk_breaker_note(ctx->brk_stream, rc, "fp16 stream");
-    if (rc != 0) return rc;                            // nothing written -> caller falls back
-
-    // Split the combined [M, Ntot] output into each member's own dst (per-row
+    // The driver splits the combined [M, Ntot] output into each member's own dst (per-row
     // unscale), honouring each dst separately so its consumers see what they expect.
-    int64_t col0 = 0;
-    for (int i = 0; i < ng; i++) {
-        rocket_unpack_output_seg(C16, Ntot, col0,
-                                 (float *)nodes[i]->data, M, Ns[i], scales);
-        col0 += Ns[i];
-        rocket_mul_mat_post(ctx, nodes[i], "fused");
-    }
+    rocket_f32_dst outs[ROCKET_MAX_FUSE];
+    for (int i = 0; i < ng; i++) outs[i] = { (float *)nodes[i]->data, Ns[i], (size_t)Ns[i] };
+    int rc = rocket_matmul_fp16_stream_f32(ctx->stream, Mp, (int)K, Bs, Ns, ng,
+                reinterpret_cast<const _Float16 *>(A16), outs, ng, (int)M, scales);
+    rk_breaker_note(ctx->brk_stream, rc, "fp16 stream");
+    if (rc != 0) return rc;   // some dst bytes may be written; the caller recomputes every member
+    for (int i = 0; i < ng; i++) rocket_mul_mat_post(ctx, nodes[i], "fused");
     return 0;
 }
 
@@ -4810,8 +5570,8 @@ static int ggml_backend_rocket_mul_mat_group(ggml_backend_rocket_context * ctx,
 // N), cached under a COMPOSITE key (the members' stable names joined by '|'), and reuse it
 // across every micro-batch / prefill. Combines the two independent levers: residency's
 // pack-B-once (eliminates the per-call weight scatter) AND fusion's shared activation pack +
-// single submit over the combined N. Engaged only when ROCKET_F16_RESIDENT is on (the
-// group runner tries it first, then falls back to the streaming-fused path on decline).
+// single submit over the combined N. Engaged for members whose own route is resident
+// (rocket_weight_route_resident); the group runner tries it first.
 //
 // The combined resident weight is BYTE-IDENTICAL to the streaming-fused layout: both scatter
 // the concatenated [Ntot,K] weight into the driver's (N/16,K/32,16,32) tiles through the SAME
@@ -4820,7 +5580,7 @@ static int ggml_backend_rocket_mul_mat_group(ggml_backend_rocket_context * ctx,
 // resident weight bytes equal the sum of the members' bytes, i.e. no extra RAM over
 // residenting them individually.
 //
-// Returns 0 (all members' dst written) or <0 to fall back cleanly (nothing written): small
+// Returns 0 (all members' dst written) or <0 to fall back (which rewrites every dst): small
 // one-shot M (< max_tile), over budget / IOVA full / MemAvailable floor, no stable weight
 // identity, or a driver failure.
 static int ggml_backend_rocket_mul_mat_group_resident(
@@ -4866,6 +5626,19 @@ static int ggml_backend_rocket_mul_mat_group_resident(
         }
     }
     if (!w) {
+        // A member already resident inside ANOTHER composite: packing it into this one would
+        // hold it twice, permanently, so the group streams -- the per-node path's rule
+        // (wcache_fused_members), and the ledger already counts that member as placed.
+        for (const std::string & mk : member_keys)
+            if (ctx->wcache_fused_members.count(mk)) return -1;
+        // A member already resident on its OWN, from a split that ran it without its siblings.
+        // Its standalone copy is dropped once the composite holds it (below), so its bytes do
+        // not count against the composite's admission.
+        size_t own_bytes = 0;
+        for (const std::string & mk : member_keys) {
+            auto own = ctx->wcache.find(mk);
+            if (own != ctx->wcache.end()) own_bytes += own->second.bytes;
+        }
         // Small one-shot M streams via the caller's streaming-fused fallback (no wasted
         // resident pack); mirrors the single-weight prepacked path's max_tile pivot.
         // Every decline below leaves the group's members STREAMED (the caller runs them through
@@ -4879,30 +5652,40 @@ static int ggml_backend_rocket_mul_mat_group_resident(
         // Budget / OOM-floor admission -- identical policy to build_resident (single path).
         if (ctx->dev_resident_full) { stream_members(); return -1; }
         const size_t est = (size_t)Ntot * K * sizeof(ggml_fp16_t);
-        if (ctx->cache_budget && ctx->resident_bytes + est > ctx->cache_budget) {
+        if (ctx->cache_budget && ctx->resident_bytes - own_bytes + est > ctx->cache_budget) {
             rk_f16_stop(ctx, "the %zuMB resident-weight budget would not hold the next %zuMB group",
                         ctx->cache_budget >> 20, est >> 20);
             stream_members(); return -1;
         }
-        if (ctx->resident_floor_bytes) {
+        if (const size_t floor_b = rk_resident_floor(ctx, nodes[0]->src[0])) {
             const size_t avail = rocket_meminfo_bytes("MemAvailable");
-            if (avail && avail < ctx->resident_floor_bytes) {
+            if (avail && avail < floor_b) {
                 ctx->dev_resident_full = true;
                 rk_f16_stop(ctx, "MemAvailable %zuMB fell below the %zuMB reserve floor",
-                            avail >> 20, ctx->resident_floor_bytes >> 20);
+                            avail >> 20, floor_b >> 20);
                 stream_members(); return -1;
             }
         }
         // The driver scatters each member straight into its global-N slice of the resident
-        // weight BO, so there is NO host [Ntot,K] concat buffer -- which at a gate|up group
-        // on an 8B model is a couple of hundred MB of transient allocation per group, on a
-        // board this file works hard to keep off the OOM line. All members are F16 and
-        // contiguous (rocket_node_fusable), which is what lets the pointers be handed over.
+        // weight BO, so an F16 group needs NO host [Ntot,K] concat buffer: its members are
+        // contiguous (rocket_node_fusable), which is what lets the pointers be handed over. A
+        // quantized member is dequantized to fp16 ONCE here, into a buffer that lives until the
+        // pack has copied it, as the per-node path's is.
         const _Float16 * Bs[ROCKET_MAX_FUSE];
         int              Ns[ROCKET_MAX_FUSE];
+        std::vector<ggml_fp16_t> dq[ROCKET_MAX_FUSE];
         for (int i = 0; i < ng; i++) {
-            Bs[i] = reinterpret_cast<const _Float16 *>(nodes[i]->src[0]->data);
-            Ns[i] = (int)nodes[i]->src[0]->ne[1];
+            const ggml_tensor * mw = nodes[i]->src[0];
+            Ns[i] = (int)mw->ne[1];
+            if (ggml_is_quantized(mw->type)) {
+                dq[i].resize((size_t)Ns[i] * K);
+                if (!rocket_weight_to_fp16(mw->data, mw->type, Ns[i], K, dq[i].data())) {
+                    stream_members(); return -1;          // undecodable type -> per-node
+                }
+                Bs[i] = reinterpret_cast<const _Float16 *>(dq[i].data());
+            } else {
+                Bs[i] = reinterpret_cast<const _Float16 *>(mw->data);
+            }
         }
         w = rocket_weights_pack_seg(ctx->dev, Mp, (int)K, (int)Ntot, Bs, Ns, ng);
         if (!w) {                                             // IOVA/alloc full -> stream the rest
@@ -4914,6 +5697,21 @@ static int ggml_backend_rocket_mul_mat_group_resident(
         ctx->wcache[key] = { w, Mp, (int)K, (int)Ntot, est };
         w_guard.dismiss();
         ctx->resident_bytes += est;
+        // The per-node path's prefill-only release of each member's source (rocket_prepack_madvise_on).
+        if (rocket_prepack_madvise_on())
+            for (int i = 0; i < ng; i++)
+                ctx->madvised_bytes += rocket_madvise_dontneed(nodes[i]->src[0]->data,
+                                                              ggml_nbytes(nodes[i]->src[0]));
+        // Drop the standalone copies the composite replaces. After the pack, not before it: a
+        // pack that fails leaves them serving the per-node path.
+        for (const std::string & mk : member_keys) {
+            auto own = ctx->wcache.find(mk);
+            if (own == ctx->wcache.end()) continue;
+            rocket_ctx * dev = ctx->dev;
+            rk_cache_evict(ctx->wcache, own, ctx->resident_bytes,
+                           [dev](rocket_weight_entry & e) { rocket_weights_free(dev, e.w); });
+            rk_f16_mark_evicted(ctx, 1);
+        }
         // Claim the members: each is now resident inside this composite, so the per-node
         // prepacked path must not pack it a second time under its own name.
         for (const std::string & mk : member_keys) ctx->wcache_fused_members.insert(mk);
@@ -4923,25 +5721,19 @@ static int ggml_backend_rocket_mul_mat_group_resident(
     // One shared activation pack (per-row scaled fp16, pad rows cleared) + one combined
     // compute, out of reused context scratch (see rk_scratch).
     float       * scales = rk_scratch(ctx->scratch_scales, (size_t)M);
-    ggml_fp16_t * C16    = rk_scratch(ctx->scratch_C16, (size_t)Mp * Ntot);
-    ggml_fp16_t * A16    = rocket_pack_activations_scratch(ctx->scratch_A16,
-                               (const float *)src1->data, (int)M, Mp, (int)K, scales);
+    ggml_fp16_t * A16    = rk_fp16_act(ctx, src1, M, Mp, K, scales);
 
-    int rc = rocket_matmul_fp16_prepacked(ctx->dev, Mp, (int)K, (int)Ntot,
-                reinterpret_cast<const _Float16 *>(A16),
-                reinterpret_cast<_Float16 *>(C16), w);
-    rk_breaker_note(ctx->brk_f16res, rc, "fp16 resident");
-    if (rc != 0) return -1;   // rc==-2 (M below resident tiling) or driver fail -> stream-fused
-
-    // Split the combined [M, Ntot] output back into each member's own dst (per-row unscale).
-    int64_t col0 = 0;
+    // The combined [M, Ntot] output, split into each member's own dst (per-row unscale).
+    rocket_f32_dst outs[ROCKET_MAX_FUSE];
     for (int i = 0; i < ng; i++) {
-        const int64_t Ni = nodes[i]->src[0]->ne[1];
-        rocket_unpack_output_seg(C16, Ntot, col0,
-                                 (float *)nodes[i]->data, M, Ni, scales);
-        col0 += Ni;
-        rocket_mul_mat_post(ctx, nodes[i], "fused-resident");
+        const int Ni = (int)nodes[i]->src[0]->ne[1];
+        outs[i] = { (float *)nodes[i]->data, Ni, (size_t)Ni };
     }
+    int rc = rocket_matmul_fp16_prepacked_f32(ctx->dev, Mp, (int)K, (int)Ntot,
+                reinterpret_cast<const _Float16 *>(A16), outs, ng, (int)M, scales, w);
+    rk_breaker_note(ctx->brk_f16res, rc, "fp16 resident");
+    if (rc != 0) return -1;   // rc==-2 (M below resident tiling) or driver fail -> fall back
+    for (int i = 0; i < ng; i++) rocket_mul_mat_post(ctx, nodes[i], "fused-resident");
     return 0;
 }
 
@@ -4987,30 +5779,18 @@ static void ggml_backend_rocket_free(ggml_backend_t backend) {
         ROCKET_LOGI("[moe-int8] experts exercised: %ld resident on the NPU (%zuMB), %ld streamed "
                     "via dequant->fp16 -- %.0f%% of the per-micro-batch dequant removed\n",
                     ctx->moe_n_resident, ctx->moe_i8_resident_bytes >> 20, streamed, res_pct);
-        // Say what that number MEANS, because the relationship is not the linear one it looks
-        // like. A streamed expert pays a weight dequant that is INDEPENDENT of its row count
-        // (it decodes the whole [N,K] whatever the router gave it), while a resident one pays a
-        // GEMM that shrinks with M. So the streamed remainder's share of the wall clock grows as
-        // the prefill shortens, and the route falls off a cliff rather than degrading smoothly:
-        // measured on gpt-oss at pp512, 99% resident is 17.6 t/s and 82% resident is 12.2 --
-        // below the 14.1 you get by simply leaving the experts on the CPU [HW sweep 2026-07-14]. Residency is not a
-        // nice-to-have for this route; it IS the route.
-        // 80%, and the threshold is CONSERVATIVE rather than measured at its edge: on the
-        // 2026-08-27 build 91% resident was the fastest arm on this board, 52% read below the
-        // experts-on-CPU baseline at pp512, and nothing has bracketed the crossover between
-        // them. So this
-        // warns over a range that includes configurations which are still a win -- the right
-        // direction for a warning whose subject is a silent 0.97x.
-        if (res_pct < 80.0)
-            ROCKET_LOGW("[moe-int8] only %.0f%% resident -- a streamed expert's dequant does not "
-                        "shrink with the row count, so a poorly-resident run can read BELOW "
-                        "leaving the experts on the CPU at short prefill (measured 0.97x at "
-                        "pp512 and 52%% resident). Under the default the pre-flight reserves a "
-                        "stack before claiming its op, so reaching here means either a limit it "
-                        "cannot see ahead -- an exhausted NPU IOVA window, raise ROCKET_N_THREADS "
-                        "-- or ROCKET_MOE=1, which claims the op without reserving anything. "
-                        "Raise ROCKET_MOE_CACHE_MB if the RAM is there, or set ROCKET_MOE=0 to "
-                        "leave the experts on the CPU.\n", res_pct);
+        // Under the default the streamed remainder is stacks the budget could not hold, taken only
+        // where their experts get enough rows to win (rocket_moe_stream_rows). ROCKET_MOE=1 streams
+        // at any row count, and there a short micro-batch is a loss: a streamed expert's dequant
+        // does not shrink with its rows, so DeepSeek-V2-Lite half resident reads 0.77x the CPU at
+        // pp128 (12 rows an expert) and 1.64x at pp512 (48) [HW sweep 2026-11-29].
+        if (res_pct < 80.0 && rocket_moe_mode() == ROCKET_MOE_FORCED)
+            ROCKET_LOGW("[moe-int8] only %.0f%% resident under ROCKET_MOE=1 -- a streamed expert's "
+                        "dequant does not shrink with its row count, so a short micro-batch (under "
+                        "~32 rows an expert) can run BELOW leaving the experts on the CPU. The "
+                        "default placement streams an unreserved stack only from "
+                        "ROCKET_MOE_STREAM_ROWS rows. Raise ROCKET_MOE_CACHE_MB if the RAM is "
+                        "there.\n", res_pct);
         // What that residency cost, once: the price of admission to the route above. It is
         // paid inside the first prefill and it is minutes on a large MoE, so it is reported
         // next to the win rather than left to be discovered as a startup hang. It is also
@@ -5089,6 +5869,7 @@ static void ggml_backend_rocket_free(ggml_backend_t backend) {
     }
     if (ctx->i8_dev) {   // resident int8 weights hold BOs on the ctx fds -> free first
         for (auto & kv : ctx->i8_rwcache)   rocket_i8_weights_free(ctx->i8_dev, kv.second.w);
+        rk_moe_preflight_dense_release(ctx->i8_resident_bytes);
         for (auto & kv : ctx->moe_i8_cache) rocket_i8_weights_free(ctx->i8_dev, kv.second.w);
         rocket_i8_ctx_free(ctx->i8_dev);
     }
@@ -5118,7 +5899,7 @@ static void ggml_backend_rocket_free(ggml_backend_t backend) {
 // the device: the handler runs on the dispatch thread while the ggml scheduler waits, so
 // every millisecond in them is a millisecond of prefill wall. rk_fa_walk is the one place
 // that decides whether a walk runs inline or fans out, so all five walks answer to a
-// single knob and the default stays the loop that shipped.
+// single knob, and ROCKET_FA_THREADS=1 is the loop that runs inline.
 //
 // The fan-out borrows the process-wide dequant pool rather than creating a second one.
 // The two never overlap -- a graph's ops are computed one at a time on the calling thread,
@@ -5169,11 +5950,11 @@ static inline void rk_fa_walk(int nc, int64_t n, F && job) {
 // both contractions in fp32 on the NPU and runs the soft-cap, mask and softmax in fp32 on the
 // host; what it keeps in fp16 is Q (scaled), the score surface between the contractions, P,
 // and the output. Rounding there is what the declaration's own reference implementation
-// also does. RANGE is not: a scaled logit past 65504 SATURATES the fp16 score surface --
-// measured on the RK3588, it is not written as inf -- so the softmax ties the keys past the
-// limit and returns a full, finite, wrong surface. So range is guarded, both ends: a scaled
-// Q that does not fit fp16 is caught at the gather, and the library flags a saturated score
-// (ROCKET_E_RANGE). Either sends the op to rocket_fa_ref_f32, which needs no fp16 surface.
+// also does. RANGE is not: a scaled logit past 65504 overflows the fp16 score surface --
+// measured on the RK3588, a score from 65504 to 65519 is written as 65504 and one of 65520
+// or more as inf, from one product or a sum -- so the softmax either ties the keys at the
+// limit or goes NaN. So range is guarded, both ends: a scaled Q that does not fit fp16 is
+// caught at the gather, and the library flags an overflowed score (ROCKET_E_RANGE). Either sends the op to rocket_fa_ref_f32, which needs no fp16 surface.
 
 // The full-precision reference for one FLASH_ATTN_EXT op, written straight into dst: Q read as
 // the op's F32 (not narrowed), K, V and the mask from the dense fp16 tiles (exactly the op's
@@ -5225,6 +6006,39 @@ static void rocket_fa_ref_f32(const ggml_tensor * q, ggml_tensor * dst,
             for (int c = 0; c < dv; c++) *(float *)(dr + (size_t)c*dst->nb[0]) = (float)(acc[c] * inv);
         }
     });
+}
+
+// One Q row of the FA gather: n f32 values `nb0` bytes apart, scaled, to fp16. Returns the
+// largest magnitude AFTER the scale, ignoring a NaN as fmaxf does. One FA scatter row: n fp16
+// values to f32 values `nb0` bytes apart. llama.cpp's Q view and the op's dst are contiguous
+// along a row (nb0 == 4), and those rows take the lanes; the strided loop is the general case.
+static inline float rk_fa_q_row(const char * src, size_t nb0, ggml_fp16_t * d, int64_t n, float scale) {
+    float amax = 0.0f;
+    int64_t c = 0;
+#ifdef ROCKET_NEON_FP16
+    if (nb0 == sizeof(float)) {
+        const float * s = (const float *)src;
+        const float32x4_t vs = vdupq_n_f32(scale);
+        float32x4_t vm = vdupq_n_f32(0.0f);
+        __fp16 * dh = (__fp16 *)d;
+        for (; c + 4 <= n; c += 4) {
+            const float32x4_t x = vmulq_f32(vs, vld1q_f32(s + c));
+            vm = vmaxnmq_f32(vm, vabsq_f32(x));
+            vst1_f16(dh + c, vcvt_f16_f32(x));
+        }
+        amax = vmaxnmvq_f32(vm);
+    }
+#endif
+    for (; c < n; c++) {
+        const float x = scale * *(const float *)(src + (size_t)c * nb0);
+        amax = fmaxf(amax, fabsf(x));
+        d[c] = ggml_fp32_to_fp16(x);
+    }
+    return amax;
+}
+static inline void rk_fa_o_row(const ggml_fp16_t * s, char * dst, size_t nb0, int64_t n) {
+    if (nb0 == sizeof(float)) { rk_f16_to_f32_row(s, (float *)dst, n); return; }
+    for (int64_t c = 0; c < n; c++) *(float *)(dst + (size_t)c * nb0) = ggml_fp16_to_fp32(s[c]);
 }
 
 static int ggml_backend_rocket_flash_attn(ggml_backend_rocket_context * ctx, ggml_tensor * dst) {
@@ -5296,12 +6110,8 @@ static int ggml_backend_rocket_flash_attn(ggml_backend_rocket_context * ctx, ggm
             const int h = (int)(r / n_tokens), t = (int)(r % n_tokens);
             ggml_fp16_t * dstrow = Qd + (size_t)r * head_dim;
             const char * src = qb + (size_t)t*q->nb[1] + (size_t)h*q->nb[2];
-            float amax = 0.0f;
-            for (int c = 0; c < head_dim; c++) {   // Q is F32; the op's scale is folded in here
-                const float x = q_scale * *(const float *)(src + (size_t)c*q->nb[0]);
-                amax = fmaxf(amax, fabsf(x));
-                dstrow[c] = ggml_fp32_to_fp16(x);
-            }
+            // Q is F32; the op's scale is folded in here
+            const float amax = rk_fa_q_row(src, q->nb[0], dstrow, head_dim, q_scale);
             if (amax > 65504.0f) q_out_of_range.store(true, std::memory_order_relaxed);
         }
     });
@@ -5435,8 +6245,7 @@ static int ggml_backend_rocket_flash_attn(ggml_backend_rocket_context * ctx, ggm
             for (int h = 0; h < n_head; h++) {
                 const ggml_fp16_t * srcrow = Od + ((size_t)h * n_tokens + (size_t)t) * dv;
                 char * dr = db + (size_t)h*dst->nb[1] + (size_t)t*dst->nb[2];
-                for (int c = 0; c < dv; c++)
-                    *(float *)(dr + (size_t)c*dst->nb[0]) = ggml_fp16_to_fp32(srcrow[c]);
+                rk_fa_o_row(srcrow, dr, dst->nb[0], dv);
             }
     });
     if (fatiming) rocket_fatiming_add(t_g1 - t_g0, t_c1 - t_g1, rocket_now_ms() - t_c1, n_kv);
@@ -5464,11 +6273,15 @@ static int ggml_backend_rocket_flash_attn(ggml_backend_rocket_context * ctx, ggm
                 ok += rocket_fadump_write(dfd, dir, g_facheck.calls, "k", Kd, nk);
                 ok += rocket_fadump_write(dfd, dir, g_facheck.calls, "v", Vd, nv);
                 ok += rocket_fadump_write(dfd, dir, g_facheck.calls, "m", Md, nm);
-                ok += rocket_fadump_write(dfd, dir, g_facheck.calls, "o", Od, no);
+                // The range fallback writes dst itself and never fills Od, whose bytes are an
+                // earlier op's; there is no fp16 output tile to dump for such an op.
+                if (!dst_written) ok += rocket_fadump_write(dfd, dir, g_facheck.calls, "o", Od, no);
                 close(dfd);
                 GGML_LOG_INFO("ROCKET FA dump: op %ld n_tokens=%d n_head=%d n_kv=%d n_kv_heads=%d "
-                              "dk=%d dv=%d: %d of 5 tiles written to %s\n", g_facheck.calls,
-                              n_tokens, n_head, n_kv, n_kv_heads, head_dim, dv, ok, dir);
+                              "dk=%d dv=%d: %d of 5 tiles written to %s%s\n", g_facheck.calls,
+                              n_tokens, n_head, n_kv, n_kv_heads, head_dim, dv, ok, dir,
+                              dst_written ? " (no output tile: the op ran on the full-precision "
+                                            "host reference)" : "");
             }
         }
         rocket_facheck_add(dst->data, ggml_nbytes(dst), n_tokens, n_head, n_kv);
@@ -5692,34 +6505,35 @@ static inline void rk_quant_act_i8_group(const float * src, int8_t * dst, int gr
     *pscale = rk_quant_row<127>(src, dst, group);   // a group is a contiguous run, like a row
 }
 
-// A[M,K] f32 -> int8 [M,K] + per-(row, K-group) scale a_scale[m*nG + g]. Rows are
-// independent, so they fan across the persistent dequant pool for a prefill-sized M
+// How many chunks a per-expert pass over `elems` elements takes. An expert's rows are few, so
+// the threshold is work and not rows (RK_ROWS_FANOUT_MIN would leave most experts serial): below
+// it, waking the pool costs as much as the pass. 16384 and 65536 read the same on DeepSeek-V2-Lite
+// and gpt-oss-20b, 1.02-1.03x the serial passes at pp512 [HW sweep 2026-11-30, RK1].
+static constexpr int64_t RK_MOE_FANOUT_MIN_ELEMS = 65536;
+static int rk_moe_chunks(int64_t elems) {
+    if (elems < RK_MOE_FANOUT_MIN_ELEMS || rocket_convert_threads() == 1 || rocket_dequant_threads() <= 1)
+        return 1;
+    return rocket_get_dequant_pool().size();
+}
+
+// A's M rows, row m at row(m), f32 -> int8 [M,K] + per-(row, K-group) scale a_scale[m*nG + g].
+// The rows are read where the graph left them, so an expert's scattered input rows need no
+// gather first. They are independent, so they fan across the persistent dequant pool
 // (bit-identical to the serial loop). Pad rows M..Mp are the caller's business.
-static void rocket_quant_act_int8_grouped(const float * src, int8_t * dst, int64_t M,
-                                          int64_t K, int group, float * a_scale) {
+template <typename Row>
+static void rocket_quant_act_int8_grouped_rows(const Row & row, int8_t * dst, int64_t M,
+                                               int64_t K, int group, float * a_scale) {
     const bool prof = rocket_convprof_on();
     const double t0 = prof ? rocket_now_ms() : 0.0;
     const int nG = (int)(K / group);
-
-    auto quant_rows = [&](int64_t m0, int64_t m1) {
-        for (int64_t m = m0; m < m1; m++)
+    rk_rows_fanout(rk_moe_chunks(M * K), M, [&](int, int64_t m0, int64_t m1) {
+        for (int64_t m = m0; m < m1; m++) {
+            const float * src = row(m);
             for (int g = 0; g < nG; g++)
-                rk_quant_act_i8_group(src + m * K + (size_t)g * group,
-                                      dst + m * K + (size_t)g * group,
+                rk_quant_act_i8_group(src + (size_t)g * group, dst + m * K + (size_t)g * group,
                                       group, a_scale + m * nG + g);
-    };
-
-    const int nthr = rocket_dequant_threads();
-    if (M < 64 || nthr <= 1) {
-        quant_rows(0, M);
-    } else {
-        rocket_dequant_pool & pool = rocket_get_dequant_pool();
-        const int64_t per = (M + pool.size() - 1) / pool.size();
-        pool.run([&](int i) {
-            const int64_t m0 = (int64_t)i * per, m1 = m0 + per > M ? M : m0 + per;
-            if (m0 < m1) quant_rows(m0, m1);
-        });
-    }
+        }
+    });
     // Counted on the MoE line, not the dense W8A8 one: this quant is reached only from
     // ggml_backend_rocket_mul_mat_id, and it is the host lever that route is judged on.
     if (prof) { rocket_moeprof_arm(); g_moeprof.quant += rocket_now_ms() - t0; }
@@ -5933,6 +6747,7 @@ struct rk_moe_preflight {
                                 // buffer, charged once, whether or not a stack is placed
     bool   all_src   = false;   // resolved with the budgets
     std::unordered_set<const void *> src_bufs;   // weight buffers already charged
+    size_t dense_i8  = 0;       // dense resident int8 BO bytes: they share i8_dev's windows
     int    n_workers = 0;       // published by the backend at init / set_n_threads
     int    live      = 0;       // live rocket backends; the ledger clears when this hits 0
     bool   announced = false;   // the "budget reached" line is printed once
@@ -6042,7 +6857,7 @@ static bool rk_moe_preflight_admit(const std::string & key, int64_t K, int64_t N
     const size_t ram_need = codes_need + (g_moe_pf.all_src ? 0 : src_need);
     const bool fits_ram  = !g_moe_pf.ram
                          || g_moe_pf.ram_used + g_moe_pf.src_used + ram_need <= g_moe_pf.ram;
-    const bool fits_iova = g_moe_pf.iova_used + iova_need <= g_moe_pf.iova;
+    const bool fits_iova = g_moe_pf.iova_used + g_moe_pf.dense_i8 + iova_need <= g_moe_pf.iova;
     const bool ok        = fits_ram && fits_iova;
     rk_moe_stack st;
     if (ok) {
@@ -6060,12 +6875,13 @@ static bool rk_moe_preflight_admit(const std::string & key, int64_t K, int64_t N
         // the tool this placement is measured with. Say WHICH budget bound it, because the
         // two have different exits.
         ROCKET_LOGI("[moe-int8] resident budget reached after %zu expert stacks (%zuMB RAM "
-                    "of which %zuMB is GGUF source, %zuMB IOVA) -- the rest of the experts "
-                    "stay on the CPU, which is a partial offload and not a loss. %s\n",
+                    "of which %zuMB is GGUF source, %zuMB IOVA) -- the rest of the stacks "
+                    "stream to the NPU as fp16 where an expert receives at least %d rows "
+                    "(ROCKET_MOE_STREAM_ROWS), and run on the CPU below that. %s\n",
                     g_moe_pf.stacks.size(),
                     (g_moe_pf.ram_used + g_moe_pf.src_used) >> 20,
                     g_moe_pf.src_used >> 20,
-                    g_moe_pf.iova_used >> 20,
+                    g_moe_pf.iova_used >> 20, rocket_moe_stream_rows(),
                     fits_ram ? "Bound by NPU IOVA: raise ROCKET_N_THREADS for more per-fd "
                                "window."
                              : "Bound by RAM: raise ROCKET_MOE_CACHE_MB if it is there.");
@@ -6087,25 +6903,27 @@ static bool rk_moe_preflight_decided(const std::string & key, bool * admitted) {
 }
 
 // What a backend may do with a stack's experts, asked once per (backend, stack) before the
-// first of them is ingested. UNDECIDED: the pre-flight never admitted this stack, which under
-// the default means its op was never claimed and under ROCKET_MOE=1 means nothing is
-// reserved, so the backend's own budget decides. CLAIMED: this backend holds one charged
-// copy and ingests without re-judging it. REFUSED: the op was placed, but every charged copy
-// belongs to another live backend and a new one does not fit, so this backend streams the
-// stack -- slower, and never past the budget.
-enum rk_moe_claim_e { RK_MOE_UNDECIDED = 0, RK_MOE_CLAIMED = 1, RK_MOE_REFUSED = 2 };
+// first of them is ingested. UNDECIDED: the pre-flight was never asked about this stack, which
+// is ROCKET_MOE=1, where nothing is reserved and the backend's own budget decides. CLAIMED:
+// this backend holds one charged copy and ingests without re-judging it. DECLINED: the stack
+// does not fit the budget, and its op was claimed to stream (rocket_moe_stream_rows), so none
+// of its experts is ingested. REFUSED: the op was placed, but every charged copy belongs to
+// another live backend and a new one does not fit, so this backend streams the stack --
+// slower, and never past the budget.
+enum rk_moe_claim_e { RK_MOE_UNDECIDED = 0, RK_MOE_CLAIMED = 1, RK_MOE_REFUSED = 2, RK_MOE_DECLINED = 3 };
 static int rk_moe_preflight_claim(const std::string & key) {
     if (key.empty()) return RK_MOE_UNDECIDED;
     std::lock_guard<std::mutex> lk(g_moe_pf.mu);
     auto it = g_moe_pf.stacks.find(key);
-    if (it == g_moe_pf.stacks.end() || !it->second.admitted) return RK_MOE_UNDECIDED;
+    if (it == g_moe_pf.stacks.end()) return RK_MOE_UNDECIDED;
+    if (!it->second.admitted)        return RK_MOE_DECLINED;
     rk_moe_stack & st = it->second;
     if (st.claimed < st.copies) { st.claimed++; return RK_MOE_CLAIMED; }
     // A new copy pays its own codes and IOVA, and the source only if no copy holds it now.
     const size_t src_need  = st.copies ? 0 : st.src;
     const bool   fits_ram  = !g_moe_pf.ram || g_moe_pf.ram_used + g_moe_pf.src_used
                                               + st.codes + src_need <= g_moe_pf.ram;
-    const bool   fits_iova = g_moe_pf.iova_used + st.iova <= g_moe_pf.iova;
+    const bool   fits_iova = g_moe_pf.iova_used + g_moe_pf.dense_i8 + st.iova <= g_moe_pf.iova;
     if (!fits_ram || !fits_iova) return RK_MOE_REFUSED;
     g_moe_pf.ram_used  += st.codes;
     g_moe_pf.src_used  += src_need;
@@ -6151,6 +6969,25 @@ static void rk_moe_preflight_close(const std::unordered_map<std::string, int> & 
         if (kv.second == RK_MOE_CLAIMED) rk_moe_preflight_release_locked(kv.first);
     if (g_moe_pf.live > 0) g_moe_pf.live--;
 }
+// The dense resident int8 weights (ROCKET_INT8_RESIDENT) live in the same i8_dev as the experts,
+// so in the same per-fd IOVA windows, and they are packed lazily while the expert stacks are
+// reserved up front. Admitting a dense weight into window a stack has reserved would fail that
+// stack's own ingest later, half resident -- the loss the pre-flight exists to prevent -- so a
+// dense weight takes only what the reservations leave, and the rest of the dense weights stream
+// on fp16. Before any stack has been judged there is no reservation to protect.
+static bool rk_moe_preflight_dense_admits(size_t bytes) {
+    std::lock_guard<std::mutex> lk(g_moe_pf.mu);
+    return !g_moe_pf.frozen || !g_moe_pf.iova_used
+        || g_moe_pf.iova_used + g_moe_pf.dense_i8 + bytes <= g_moe_pf.iova;
+}
+static void rk_moe_preflight_dense_charge(size_t bytes) {
+    std::lock_guard<std::mutex> lk(g_moe_pf.mu);
+    g_moe_pf.dense_i8 += bytes;
+}
+static void rk_moe_preflight_dense_release(size_t bytes) {
+    std::lock_guard<std::mutex> lk(g_moe_pf.mu);
+    g_moe_pf.dense_i8 -= bytes < g_moe_pf.dense_i8 ? bytes : g_moe_pf.dense_i8;
+}
 // A worker count set through the public API after init. No effect once the budgets are
 // frozen (the first supports_op), which is the same "call before graph compute" contract
 // ggml_backend_rocket_set_n_threads already documents for the worker pools themselves.
@@ -6175,16 +7012,21 @@ static void rk_moe_preflight_set_workers(int n_workers) {
 //    reads as "the win didn't materialize", not as a bug.
 //
 // M_e is rounded up to a rung of a FIXED ladder with two steps per octave, starting at the
-// granule (default 64):
+// granule (default 16):
 //
-//     64, 96, 128, 192, 256, 384, 512, 768, 1024, 1536, 2048, 3072, 4096, ...
+//     16, 24, 32, 48, 64, 96, 128, 192, 256, 384, 512, 768, 1024, 1536, 2048, 3072, 4096, ...
 //
 // Two properties, and both are the whole point:
 //
-//   BOUNDED BY CONSTRUCTION. Two rungs per octave means every M a router can produce
-//   (M_e <= n_tokens * n_expert_used, so a few thousand at most) lands on one of ~15 values.
-//   With room for a couple of distinct (K,N) expert shapes that stays comfortably inside the
-//   driver's 32-slot table -- and it is bounded with no state that can be got wrong.
+//   BOUNDED BY CONSTRUCTION. An expert's rows never exceed the micro-batch (a token routes to
+//   an expert at most once), so at the default floor -ub 512 reaches 11 rungs and -ub 2048 15.
+//   A model with two expert shapes (gate/up and down) therefore asks for at most 22 slots at
+//   -ub 512 and 30 at -ub 2048: inside the driver's 32-slot table, and bounded with no state
+//   that can be got wrong. Past -ub 2048 a two-shape model can exceed the table. Both
+//   128-expert models measured reach 29-30 at -ub 2048 under llama-bench's prompt
+//   (Qwen3-30B-A3B and Inkling-2-Mini: some expert receives more than 1536 of a micro-batch's
+//   2048 rows), and the library recycled no slot in either run [HW sweep 2026-11-24, RK1].
+//   ROCKET_MOE_M_BUCKET=64 drops the four lowest rungs.
 //
 //   PADDING IS CAPPED. A rung is at most 1.5x the one below, so a bucket never exceeds M by
 //   more than ~33%, and is ~15% over on average. Pad rows quantize to zero and contribute
@@ -6203,38 +7045,47 @@ static void rk_moe_preflight_set_workers(int n_workers) {
 static inline uint64_t rk_moe_slot_key(int Mb, int K, int N) {
     return ((uint64_t)(uint32_t)Mb << 42) | ((uint64_t)(uint32_t)K << 21) | (uint32_t)N;
 }
+// The ladder itself: the smallest rung at or above M, from a granule g (a power of two >= 4,
+// see the env reader). The fp16 route's GEMM takes it too.
+static inline int rk_moe_rung(int g, int M) {
+    if (M <= g) return g;
+    for (int p = g; p <= (1 << 22); p *= 2) {
+        // The 1.5x rung between p and 2p, rounded up onto the planners' M%4 rule. That
+        // rounding is load-bearing at a small granule: at g=4 the raw rung would be 6, which
+        // the resident int8 planner refuses (-1) and the expert would silently fall back to
+        // fp16.
+        const int mid = (p + p / 2 + 3) & ~3;
+        if (M <= mid)   return mid;
+        if (M <= p * 2) return p * 2;
+    }
+    return (M + 3) & ~3;                            // absurd M: still M%4-legal
+}
 static int rocket_moe_bucket_m(ggml_backend_rocket_context * ctx, int M, int K, int N) {
     if (ctx->moe_m_granule == 0) ctx->moe_m_granule = rocket_moe_m_bucket_env();
-    const int g = ctx->moe_m_granule;              // a power of two >= 4 (see the env reader)
-
-    int Mb = g;
-    if (M > g) {
-        Mb = (M + 3) & ~3;                          // absurd M: fall through, still M%4-legal
-        for (int p = g; p <= (1 << 22); p *= 2) {
-            // The 1.5x rung between p and 2p, rounded up onto the resident int8 planner's
-            // M%4 rule. That rounding is load-bearing at a small granule: at g=4 the raw rung
-            // would be 6, which the planner refuses (-1) and the expert would silently fall
-            // back to fp16.
-            const int mid = (p + p / 2 + 3) & ~3;
-            if (M <= mid)   { Mb = mid;   break; }
-            if (M <= p * 2) { Mb = p * 2; break; }
-        }
-    }
+    const int Mb = rk_moe_rung(ctx->moe_m_granule, M);
 
     // Track the distinct (M,K,N) slots we have asked librocketnpu for. Purely diagnostic now
     // that the ladder bounds them -- but warn once if we ever near its 32-slot table. Past it the
     // library recycles the least recently used slot (rocket_slot_get), so shapes that cycle
     // through more than 32 slots free and re-allocate scratch BOs on every miss, and an
     // allocation that fails (rki_ctx_scratch returns NULL) degrades that expert to fp16. Both
-    // read as "the win didn't materialize" rather than as a fault. Shapes past 2^21 cannot be packed into the
-    // key; they are far outside any real model, so skip the accounting rather than mis-key it.
+    // read as "the win didn't materialize" rather than as a fault. The table belongs to i8_dev,
+    // which only these experts use unless ROCKET_INT8_RESIDENT also puts dense int8 weights in
+    // it, and this count does not see those shapes. So the warning fires on the 33rd shape,
+    // where recycling starts, and at 28 when the dense path shares the table; either way on
+    // the one insert that adds that shape. Shapes past 2^21 cannot be packed into the key;
+    // they are far outside any real model, so skip the accounting rather than mis-key it.
     if (K < (1 << 21) && N < (1 << 21)) {
-        ctx->moe_slots.insert(rk_moe_slot_key(Mb, K, N));
-        if (ctx->moe_slots.size() == 28)
-            GGML_LOG_WARN("[moe-int8] %zu distinct (M,K,N) scratch slots, near librocketnpu's 32 "
-                          "-- past them it recycles the least recently used, re-allocating "
-                          "scratch on every miss. Raise ROCKET_MOE_M_BUCKET to collapse them.\n",
-                          ctx->moe_slots.size());
+        const bool   added = ctx->moe_slots.insert(rk_moe_slot_key(Mb, K, N)).second;
+        const size_t n     = ctx->moe_slots.size();
+        if (added && (n == 28 || n == 33)) {
+            const bool shared = rocket_knob_int("ROCKET_INT8_RESIDENT", 0) > 0;
+            if (n == (shared ? 28u : 33u))
+                GGML_LOG_WARN("[moe-int8] %zu distinct (M,K,N) scratch slots%s: past librocketnpu's "
+                              "32 it recycles the least recently used, re-allocating scratch on "
+                              "every miss. Raise ROCKET_MOE_M_BUCKET to collapse them.\n", n,
+                              shared ? ", sharing the table with ROCKET_INT8_RESIDENT's weights" : "");
+        }
     }
     return Mb;
 }
@@ -6250,12 +7101,11 @@ static int rocket_moe_bucket_m(ggml_backend_rocket_context * ctx, int M, int K, 
 // is the total resident bytes.
 //
 // Removing 60% of the tax is NOT worth 60% of the win, though. What a streamed expert keeps
-// paying is M-independent, so the remainder's share of the wall grows as the prefill
-// shortens and a partly-resident model can land BELOW leaving the experts on the CPU:
-// gpt-oss-20b at pp512 is 17.6 t/s at 99% resident and 12.2 at 82%, against 14.1 for the CPU
-// [HW sweep 2026-07-14]. That is why the placement decision is taken in supports_op, before
-// any of this runs -- see rk_moe_preflight_admit. This path is reached with the stack already
-// reserved under the default; the budget test below is the ROCKET_MOE=1 arm's, and the
+// paying is M-independent, so the remainder's share of the wall grows as the prefill shortens,
+// and under 16-32 rows an expert it costs more than the CPU does. That is why the placement
+// decision is taken in supports_op, before any of this runs -- see rk_moe_preflight_admit and
+// rocket_moe_stream_rows. Under the default this path is reached with the stack already reserved,
+// or declined and streaming whole; the budget test below is the ROCKET_MOE=1 arm's, and the
 // fallbacks past it are the ones no pre-flight can predict.
 static const rocket_moe_i8_expert * rocket_moe_expert_resident(
         ggml_backend_rocket_context * ctx, const ggml_tensor * as, const std::string & base,
@@ -6293,7 +7143,8 @@ static const rocket_moe_i8_expert * rocket_moe_expert_resident(
     if (ctx->moe_i8_full) { ctx->moe_streamed_keys.insert(key); return nullptr; }
 
     // This backend's claim on the stack's resident copy, taken once, before its first expert
-    // is ingested (see rk_moe_preflight_claim). A refused claim streams the whole stack here.
+    // is ingested (see rk_moe_preflight_claim). A refused or declined one streams the whole
+    // stack here.
     auto cl = ctx->moe_claims.find(base);
     if (cl == ctx->moe_claims.end()) {
         // The slot first and the claim second, so an allocation that throws cannot strand a
@@ -6305,7 +7156,10 @@ static const rocket_moe_i8_expert * rocket_moe_expert_resident(
                         "copy and a second one does not fit the residency budget -- this "
                         "backend streams its experts via dequant->fp16\n", base.c_str());
     }
-    if (cl->second == RK_MOE_REFUSED) { ctx->moe_streamed_keys.insert(key); return nullptr; }
+    if (cl->second == RK_MOE_REFUSED || cl->second == RK_MOE_DECLINED) {
+        ctx->moe_streamed_keys.insert(key);
+        return nullptr;
+    }
 
     // Charge the budget for the int8 codes, the group scales, AND the expert's GGUF source
     // bytes (as->nb[2] is exactly one expert's payload).
@@ -6361,8 +7215,8 @@ static const rocket_moe_i8_expert * rocket_moe_expert_resident(
     // context's grow-only scratch: the codes are consumed by the pack below (which scatters
     // them into the resident NPU BOs) and then dropped, so only the scales are kept.
     const char * W_src = (const char *)as->data + (size_t)e * as->nb[2];
-    ctx->moe_ingest_codes.resize((size_t)N * K);
-    ctx->moe_ingest_scales.resize((size_t)N * nG);
+    rk_scratch(ctx->moe_ingest_codes, (size_t)N * K);
+    rk_scratch(ctx->moe_ingest_scales, (size_t)N * nG);
     const double t_ingest = rocket_now_ms();
     if (!rocket_moe_ingest_int8(W_src, as->type, N, K, group,
                                 ctx->moe_ingest_codes.data(), ctx->moe_ingest_scales.data())) {
@@ -6434,6 +7288,60 @@ static const rocket_moe_i8_expert * rocket_moe_expert_resident(
     return &slot;
 }
 
+// Bucket a MUL_MAT_ID's (slot, token) rows by expert id: the CPU reference's matrix_rows, as
+// a counting sort. Pass 1 counts rows per expert into off[x+1], a prefix sum turns the counts
+// into each expert's contiguous span [off[x], off[x+1]), and pass 2 fills slot[] and tok[] in
+// that order. Within an expert, rows keep (token, slot) order.
+//
+// A NEGATIVE id skips its slot, and that slot's dst row is zeroed here: ggml.h's contract is
+// that an id of -1 skips the slot and zeroes the matching row of the result, which is what the
+// CPU backend does. Every negative id is read the same way. The CPU backend asserts on one
+// other than -1, and none of them can index an expert. A skipped row enters no bucket, so the
+// spans total fewer rows than n_used * n_tokens.
+//
+// A DUPLICATE id (one expert chosen by two slots of one token) needs nothing: each (slot,
+// token) is its own row of the bucket with its own dst row, so the expert's GEMM computes both.
+//
+// Returns false on an id at or above n_expert, a malformed graph that supports_op cannot see
+// because ids is data. dst rows already zeroed by then are left so; the graph fails.
+static bool rk_moe_bucket_rows(const ggml_tensor * ids, int64_t n_expert, ggml_tensor * dst,
+                               std::vector<int32_t> & off, std::vector<int32_t> & slot,
+                               std::vector<int32_t> & tok) {
+    const int64_t n_used   = ids->ne[0];
+    const int64_t n_tokens = ids->ne[1];
+    auto id_at = [&](int64_t e, int64_t t) {
+        return *(const int32_t *)((const char *)ids->data + t * ids->nb[1] + e * ids->nb[0]);
+    };
+    off.assign((size_t)n_expert + 1, 0);
+    for (int64_t t = 0; t < n_tokens; t++) {
+        for (int64_t e = 0; e < n_used; e++) {
+            const int32_t x = id_at(e, t);
+            if (x < 0) {
+                memset((char *)dst->data + t * dst->nb[2] + e * dst->nb[1], 0,
+                       (size_t)dst->ne[0] * sizeof(float));
+                continue;
+            }
+            if (x >= n_expert) return false;
+            off[(size_t)x + 1]++;
+        }
+    }
+    for (int64_t x = 0; x < n_expert; x++) off[(size_t)x + 1] += off[(size_t)x];
+    const int32_t n_rows = off[(size_t)n_expert];
+    slot.resize((size_t)n_rows);
+    tok.resize((size_t)n_rows);
+    std::vector<int32_t> cur(off.begin(), off.end() - 1);   // per-expert write cursor
+    for (int64_t t = 0; t < n_tokens; t++) {
+        for (int64_t e = 0; e < n_used; e++) {
+            const int32_t x = id_at(e, t);
+            if (x < 0) continue;
+            const int32_t p = cur[(size_t)x]++;
+            slot[(size_t)p] = (int32_t)e;
+            tok[(size_t)p]  = (int32_t)t;
+        }
+    }
+    return true;
+}
+
 // ---------------------------------------------------------------------------
 // MUL_MAT_ID (MoE routed-expert FFN)
 //
@@ -6445,7 +7353,7 @@ static const rocket_moe_i8_expert * rocket_moe_expert_resident(
 //     dst        -> [N, n_expert_used, n_tokens]
 // and, for every (slot e in 0..n_used, token t):
 //     x         = ids[e, t]                          (the selected expert)
-//     dst[:,e,t] = as[:,:,x] @ b[:, e % ne11, t]
+//     dst[:,e,t] = as[:,:,x] @ b[:, e % ne11, t]     (zero when x is negative)
 //
 // The dense MUL_MAT handler can't run this: the weight is selected per row by a
 // runtime index, so the op is n_expert independent small GEMMs whose row counts
@@ -6466,15 +7374,19 @@ static const rocket_moe_i8_expert * rocket_moe_expert_resident(
 //   fp16 (an F16/F32/BF16 expert, an expert that did not fit the resident budget, or
 //   ROCKET_MOE_NATIVE=0). The weight is dequantized to fp16 per micro-batch and run
 //   through the multicore fp16 GEMM -- the original route, kept as the fallback and as the
-//   A/B baseline.
+//   A/B baseline. For an op that declares an accumulator below F16 (llama.cpp does, on every
+//   NVFP4 expert stack) the dequant runs under the power-of-two pre-scale, which bounds every
+//   fp16 intermediate by K; see rocket_weight_to_fp16_pow2. The native route needs nothing
+//   for it: its K-group partials are int32 and their combine is fp32.
 //
 // Faithful to the reference within each route's numeric envelope -- proven by
 // test-rocket-moe (cosine vs the CPU backend, on both routes) and the per-model
 // differential-PPL / greedy-match gates.
 //
 // Returns 0 on success. A failed NPU job degrades that ONE expert (native -> fp16 -> CPU),
-// never aborting the graph; nonzero is returned only on a malformed graph (an id outside
-// [0,n_expert), which supports_op cannot see because ids is data).
+// never aborting the graph; nonzero is returned only on a malformed graph (an id at or above
+// n_expert, which supports_op cannot see because ids is data). A negative id skips its slot;
+// see rk_moe_bucket_rows.
 static int ggml_backend_rocket_mul_mat_id(ggml_backend_rocket_context * ctx, ggml_tensor * dst) {
     const ggml_tensor * as  = dst->src[0];   // experts [K, N, n_expert]
     const ggml_tensor * b   = dst->src[1];   // input   [K, ne11, n_tokens]
@@ -6484,59 +7396,42 @@ static int ggml_backend_rocket_mul_mat_id(ggml_backend_rocket_context * ctx, ggm
     const int64_t N        = as->ne[1];
     const int64_t n_expert = as->ne[2];
     const int64_t ne11     = b->ne[1];       // b's expert-slot dim (1 broadcasts, or n_used)
-    const int64_t n_used   = ids->ne[0];     // n_expert_used
-    const int64_t n_tokens = ids->ne[1];
     const ggml_type wt     = as->type;
-    const bool  w_is_f16   = (wt == GGML_TYPE_F16);
+    // An op declaring an accumulator below F16 takes the fp16 route's weight through the
+    // power-of-two pre-scale, F16 included, so it never reads an F16 expert zero-copy.
+    const bool  prescale   = rocket_op_prescale(dst);
+    const bool  w_is_f16   = (wt == GGML_TYPE_F16) && !prescale;
 
     // --- bucket (slot,token) rows by expert id (the reference's matrix_rows) ---
-    // Counting sort: pass 1 counts rows per expert into off[e+1]; prefix-sum gives
-    // each expert's contiguous span; pass 2 fills the flat (slot,tok) row lists.
     std::vector<int32_t> & off  = ctx->moe_expert_off;
     std::vector<int32_t> & slot = ctx->moe_row_slot;
     std::vector<int32_t> & tok  = ctx->moe_row_tok;
-    off.assign((size_t)n_expert + 1, 0);
-    const int64_t total_rows = n_used * n_tokens;
-    slot.resize((size_t)total_rows);
-    tok.resize((size_t)total_rows);
-    for (int64_t t = 0; t < n_tokens; t++) {
-        for (int64_t e = 0; e < n_used; e++) {
-            const int32_t x = *(const int32_t *)((const char *)ids->data + t * ids->nb[1] + e * ids->nb[0]);
-            if (x < 0 || x >= n_expert) return 1;   // malformed graph
-            off[x + 1]++;
-        }
-    }
-    for (int64_t e = 0; e < n_expert; e++) off[e + 1] += off[e];
-    std::vector<int32_t> cur(off.begin(), off.end() - 1);   // per-expert write cursor
-    for (int64_t t = 0; t < n_tokens; t++) {
-        for (int64_t e = 0; e < n_used; e++) {
-            const int32_t x = *(const int32_t *)((const char *)ids->data + t * ids->nb[1] + e * ids->nb[0]);
-            const int32_t p = cur[x]++;
-            slot[p] = (int32_t)e;
-            tok[p]  = (int32_t)t;
-        }
-    }
+    if (!rk_moe_bucket_rows(ids, n_expert, dst, off, slot, tok)) return 1;   // malformed graph
 
     const size_t nb_b_slot = b->nb[1];    // stride over b's expert-slot dim
     const size_t nb_b_tok  = b->nb[2];    // stride over b's token dim
     const size_t nb_d_slot = dst->nb[1];  // stride over dst's slot dim
     const size_t nb_d_tok  = dst->nb[2];  // stride over dst's token dim
-    const int    nth       = ctx->n_threads;
 
     // Scatter one expert's [M_e,N] fp16 result (undoing the per-row activation
-    // scale) into each row's dst[:, slot, tok]. Shared by the NPU and fallback paths.
-    auto scatter_fp16 = [&](const ggml_fp16_t * C16, int64_t r0, int64_t M_e) {
-        for (int64_t r = 0; r < M_e; r++) {
-            float * drow = (float *)((char *)dst->data + tok[r0 + r] * nb_d_tok + slot[r0 + r] * nb_d_slot);
-            rk_unpack_row(C16 + (size_t)r * N, drow, N, ctx->moe_scales[r]);
-        }
+    // scale, with the weight's pre-scale folded into it) into each row's dst[:, slot, tok].
+    // Its rows are distinct (slot, token) pairs, so the chunks write disjoint destinations.
+    auto scatter_fp16 = [&](const ggml_fp16_t * C16, const float * scales, int64_t r0, int64_t M_e) {
+        rk_rows_fanout(rk_moe_chunks(M_e * N), M_e, [&](int, int64_t a, int64_t z) {
+            for (int64_t r = a; r < z; r++) {
+                float * drow = (float *)((char *)dst->data + tok[r0 + r] * nb_d_tok + slot[r0 + r] * nb_d_slot);
+                rk_unpack_row(C16 + (size_t)r * N, drow, N, scales[r]);
+            }
+        });
     };
-    // Scatter a [M_e,N] f32 CPU-fallback result (no scale; computed from raw inputs).
+    // Scatter a [M_e,N] f32 result: the native route's, or a CPU fallback's (no scale).
     auto scatter_f32 = [&](const float * Cf, int64_t r0, int64_t M_e) {
-        for (int64_t r = 0; r < M_e; r++) {
-            float * drow = (float *)((char *)dst->data + tok[r0 + r] * nb_d_tok + slot[r0 + r] * nb_d_slot);
-            memcpy(drow, Cf + (size_t)r * N, (size_t)N * sizeof(float));
-        }
+        rk_rows_fanout(rk_moe_chunks(M_e * N), M_e, [&](int, int64_t a, int64_t z) {
+            for (int64_t r = a; r < z; r++) {
+                float * drow = (float *)((char *)dst->data + tok[r0 + r] * nb_d_tok + slot[r0 + r] * nb_d_slot);
+                memcpy(drow, Cf + (size_t)r * N, (size_t)N * sizeof(float));
+            }
+        });
     };
 
     // --- native-quant route: is it available for THIS op? ---
@@ -6573,17 +7468,30 @@ static int ggml_backend_rocket_mul_mat_id(ggml_backend_rocket_context * ctx, ggm
 
         const char * W_src = (const char *)as->data + e * as->nb[2];   // expert weight [N,K]
 
-        // gather this expert's M_e input rows into a dense [M_e,K] f32 tile (both routes
-        // consume it: the native one quantizes it, the fp16 one packs it)
-        const double t_gather = prof ? rocket_now_ms() : 0.0;
-        ctx->moe_Af32.resize((size_t)M_e * K);
-        for (int64_t r = 0; r < M_e; r++) {
+        // This expert's input row r, where the graph left it. The native route quantizes it
+        // from there.
+        auto src_row = [&](int64_t r) -> const float * {
             const int64_t i11 = slot[r0 + r] % ne11;   // b's slot (broadcast when ne11==1)
             const int64_t i12 = tok[r0 + r];
-            const float * src = (const float *)((const char *)b->data + i12 * nb_b_tok + i11 * nb_b_slot);
-            memcpy(ctx->moe_Af32.data() + (size_t)r * K, src, (size_t)K * sizeof(float));
-        }
-        if (prof) g_moeprof.gather += rocket_now_ms() - t_gather;
+            return (const float *)((const char *)b->data + i12 * nb_b_tok + i11 * nb_b_slot);
+        };
+        // The M_e rows gathered into a dense [M_e,K] f32 tile, which the fp16 route, the CPU
+        // fallbacks and the cosine probe read. Gathered on first use.
+        // Every buffer below is grow-only (rk_scratch): the router hands each expert a different
+        // M_e, and a plain resize() would shrink the vector for a small expert and zero the tail
+        // again for the next large one, a write of bytes that are then written a second time.
+        float * gathered = nullptr;
+        auto dense_rows = [&]() -> const float * {
+            if (gathered) return gathered;
+            const double t_gather = prof ? rocket_now_ms() : 0.0;
+            float * Af32 = rk_scratch(ctx->moe_Af32, (size_t)M_e * K);
+            rk_rows_fanout(rk_moe_chunks(M_e * K), M_e, [&](int, int64_t a, int64_t z) {
+                for (int64_t r = a; r < z; r++)
+                    memcpy(Af32 + (size_t)r * K, src_row(r), (size_t)K * sizeof(float));
+            });
+            if (prof) g_moeprof.gather += rocket_now_ms() - t_gather;
+            return gathered = Af32;
+        };
 
         // ---- route 1: NATIVE-QUANT (resident int8 codes, group-wise scales) ----
         if (group > 0) {
@@ -6599,16 +7507,14 @@ static int ggml_backend_rocket_mul_mat_id(ggml_backend_rocket_context * ctx, ggm
                 // fixed-size resident-scratch table from filling. Pad rows quantize to zero
                 // and contribute nothing; their output rows are computed and discarded.
                 const int Mb = rocket_moe_bucket_m(ctx, (int)M_e, (int)K, (int)N);
-                ctx->moe_qA.resize((size_t)Mb * K);
-                ctx->moe_a_scale.resize((size_t)Mb * nG);
-                ctx->moe_Cgw.resize((size_t)Mb * N);
+                int8_t * qA      = rk_scratch(ctx->moe_qA, (size_t)Mb * K);
+                float  * a_scale = rk_scratch(ctx->moe_a_scale, (size_t)Mb * nG);
+                float  * Cgw     = rk_scratch(ctx->moe_Cgw, (size_t)Mb * N);
                 if (Mb > M_e) {   // the scratch is reused across experts -> clear the pad
-                    memset(ctx->moe_qA.data() + (size_t)M_e * K, 0, (size_t)(Mb - M_e) * K);
-                    std::fill(ctx->moe_a_scale.begin() + (size_t)M_e * nG,
-                              ctx->moe_a_scale.begin() + (size_t)Mb  * nG, 1.0f);
+                    memset(qA + (size_t)M_e * K, 0, (size_t)(Mb - M_e) * K);
+                    std::fill(a_scale + (size_t)M_e * nG, a_scale + (size_t)Mb * nG, 1.0f);
                 }
-                rocket_quant_act_int8_grouped(ctx->moe_Af32.data(), ctx->moe_qA.data(),
-                                              M_e, K, group, ctx->moe_a_scale.data());
+                rocket_quant_act_int8_grouped_rows(src_row, qA, M_e, K, group, a_scale);
 
                 // The primitive applies a_scale[m,g]*b_scale[n,g] to each K-group's int32
                 // partial INSIDE the readback loop the integer partials already force, and
@@ -6617,8 +7523,8 @@ static int ggml_backend_rocket_mul_mat_id(ggml_backend_rocket_context * ctx, ggm
                 // avoids (+0.6% as fused, vs the ~2.8ms a separate pass was projected at).
                 const double t_gemm = prof ? rocket_now_ms() : 0.0;
                 const int rc = rocket_matmul_int8_prepacked_gw(
-                        ctx->i8_dev, Mb, (int)K, (int)N, ctx->moe_qA.data(),
-                        ctx->moe_a_scale.data(), rw->b_scale.data(), ctx->moe_Cgw.data(), rw->w);
+                        ctx->i8_dev, Mb, (int)K, (int)N, qA,
+                        a_scale, rw->b_scale.data(), Cgw, rw->w);
                 rk_breaker_note(ctx->brk_i8, rc, "MoE resident int8");
                 if (prof) {
                     g_moeprof.gemm += rocket_now_ms() - t_gemm;
@@ -6630,12 +7536,9 @@ static int ggml_backend_rocket_mul_mat_id(ggml_backend_rocket_context * ctx, ggm
                     // Faithfulness probe (ROCKET_MOE_COSINE=1): one expert per op, rotating,
                     // against the fp64 CPU reference. See rocket_moe_cosine_on.
                     if (cos_probe && e == cos_expert) {
-                        ctx->moe_Cf32.resize((size_t)M_e * N);
-                        rocket_cpu_matmul_slice(ctx->moe_Af32.data(), (const void *)W_src, wt,
-                                                ctx->moe_Cf32.data(), M_e, N, K);
-                        const double c = rocket_cosine_f32(ctx->moe_Cgw.data(),
-                                                           ctx->moe_Cf32.data(),
-                                                           (size_t)M_e * N);
+                        float * Cf32 = rk_scratch(ctx->moe_Cf32, (size_t)M_e * N);
+                        rocket_cpu_matmul_slice(dense_rows(), (const void *)W_src, wt, Cf32, M_e, N, K);
+                        const double c = rocket_cosine_f32(Cgw, Cf32, (size_t)M_e * N);
                         if (!g_moecos_armed) { atexit(rocket_moecos_dump); g_moecos_armed = 1; }
                         g_moecos.sum += c;
                         if (c < g_moecos.min) g_moecos.min = c;
@@ -6647,7 +7550,7 @@ static int ggml_backend_rocket_mul_mat_id(ggml_backend_rocket_context * ctx, ggm
                         if ((g_moecos.n % 24) == 0) rocket_moecos_dump();
                     }
                     const double t_sc = prof ? rocket_now_ms() : 0.0;
-                    scatter_f32(ctx->moe_Cgw.data(), r0, M_e);   // first M_e rows; pad discarded
+                    scatter_f32(Cgw, r0, M_e);   // first M_e rows; pad discarded
                     if (prof) g_moeprof.scatter += rocket_now_ms() - t_sc;
                     continue;
                 }
@@ -6676,54 +7579,59 @@ static int ggml_backend_rocket_mul_mat_id(ggml_backend_rocket_context * ctx, ggm
             if (prof) { g_moeprof.fp16 += rocket_now_ms() - t_fp16; g_moeprof.fp16_gemms++; }
         });
 
-        const int64_t Mp = rocket_pad_m((int)M_e);   // driver needs M%4; pad rows = 0
-        ctx->moe_A16.resize((size_t)Mp * K);
+        // The streaming context caches scratch BOs per (M,K,N), so the row count goes up the
+        // native route's ladder here too: a distinct M per expert would allocate a slot per call.
+        const int64_t Mp = rk_moe_rung(rocket_moe_m_bucket_env(), (int)M_e);   // %4; pad rows = 0
+        ggml_fp16_t * A16 = rk_scratch(ctx->moe_A16, (size_t)Mp * K);
         if (Mp > M_e)   // clear the pad rows (moe_A16 is reused, so they may be stale)
-            memset(ctx->moe_A16.data() + (size_t)M_e * K, 0, (size_t)(Mp - M_e) * K * sizeof(ggml_fp16_t));
-        ctx->moe_scales.resize((size_t)M_e);
-        rocket_pack_activations(ctx->moe_Af32.data(), ctx->moe_A16.data(), M_e, K, ctx->moe_scales.data());
+            memset(A16 + (size_t)M_e * K, 0, (size_t)(Mp - M_e) * K * sizeof(ggml_fp16_t));
+        float * scales = rk_scratch(ctx->moe_scales, (size_t)M_e);
+        rocket_pack_activations_rows(src_row, A16, M_e, K, scales, rk_moe_chunks(M_e * K));
 
-        // expert weight slice [N,K]: F16 zero-copy, else dequant->fp16 (F32/BF16/quant)
+        // expert weight slice [N,K]: F16 zero-copy, else dequant->fp16 (F32/BF16/quant), under
+        // the pre-scale when the op declares an accumulator below F16
         const ggml_fp16_t * Bp;
+        int w_pow2 = 0;                           // Bp holds the expert's weight * 2^-w_pow2
         if (w_is_f16) {
             Bp = (const ggml_fp16_t *)W_src;
         } else {
-            ctx->moe_B16.resize((size_t)N * K);
-            if (rocket_weight_to_fp16(W_src, wt, N, K, ctx->moe_B16.data())) {
-                Bp = ctx->moe_B16.data();
+            ggml_fp16_t * B16 = rk_scratch(ctx->moe_B16, (size_t)N * K);
+            const bool ok = prescale
+                ? rocket_weight_to_fp16_pow2(W_src, wt, N, K, B16, &w_pow2)
+                : rocket_weight_to_fp16(W_src, wt, N, K, B16);
+            if (ok) {
+                Bp = B16;
             } else {
                 // undecodable weight (supports_op gates the types, so this is defensive):
                 // CPU-fallback this expert straight from the raw weight.
-                ctx->moe_Cf32.resize((size_t)M_e * N);
+                float * Cf32 = rk_scratch(ctx->moe_Cf32, (size_t)M_e * N);
                 ctx->n_cpu_fallbacks++;
-                rocket_cpu_matmul_slice(ctx->moe_Af32.data(), (const void *)W_src, wt,
-                                        ctx->moe_Cf32.data(), M_e, N, K);
-                scatter_f32(ctx->moe_Cf32.data(), r0, M_e);
+                rocket_cpu_matmul_slice(dense_rows(), (const void *)W_src, wt, Cf32, M_e, N, K);
+                scatter_f32(Cf32, r0, M_e);
                 continue;
             }
         }
 
         // NPU GEMM: C[Mp,N] = A[Mp,K] * Bp[N,K]^T, N fanned across the worker fds.
-        ctx->moe_C16.resize((size_t)Mp * N);
-        int rc = rocket_matmul_fp16_mt((int)Mp, (int)K, (int)N,
-                     reinterpret_cast<const _Float16 *>(ctx->moe_A16.data()),
-                     reinterpret_cast<const _Float16 *>(Bp),
-                     reinterpret_cast<_Float16 *>(ctx->moe_C16.data()),
-                     nth);
+        ggml_fp16_t * C16 = rk_scratch(ctx->moe_C16, (size_t)Mp * N);
+        bool tried_mt = false;
+        const int rc = rk_fp16_gemm(ctx, (int)Mp, (int)K, (int)N, A16, Bp, C16, &tried_mt);
         if (rc != 0) {
             // Degrade this expert to a correct CPU matmul (from the original f32
             // inputs, ignoring the scaled A16) rather than aborting the graph.
-            GGML_LOG_ERROR("%s: rocket_matmul_fp16_mt failed (%d) expert=%lld M_e=%lld K=%lld N=%lld"
-                           " -> CPU fallback for this expert\n",
-                           __func__, rc, (long long)e, (long long)M_e, (long long)K, (long long)N);
-            ctx->moe_Cf32.resize((size_t)M_e * N);
+            // An expert the open breakers sent here directly was already announced.
+            if (tried_mt)
+                GGML_LOG_ERROR("%s: the fp16 GEMM failed (%d) expert=%lld M_e=%lld K=%lld N=%lld"
+                               " -> CPU fallback for this expert\n",
+                               __func__, rc, (long long)e, (long long)M_e, (long long)K, (long long)N);
+            float * Cf32 = rk_scratch(ctx->moe_Cf32, (size_t)M_e * N);
             ctx->n_cpu_fallbacks++;
-            rocket_cpu_matmul_slice(ctx->moe_Af32.data(), (const void *)W_src, wt,
-                                    ctx->moe_Cf32.data(), M_e, N, K);
-            scatter_f32(ctx->moe_Cf32.data(), r0, M_e);
+            rocket_cpu_matmul_slice(dense_rows(), (const void *)W_src, wt, Cf32, M_e, N, K);
+            scatter_f32(Cf32, r0, M_e);
             continue;
         }
-        scatter_fp16(ctx->moe_C16.data(), r0, M_e);
+        rk_fold_pow2(scales, M_e, w_pow2);
+        scatter_fp16(C16, scales, r0, M_e);
     }
     ctx->route_ops["moe"]++;   // an expert that fell back counts in n_cpu_fallbacks instead
     return 0;
@@ -6755,14 +7663,25 @@ static bool rocket_diag_serialize(void) {
 // non-host CPU_REPACK buffer for its fast decode kernels. The NPU cannot read that
 // layout. A model loader that still holds the original (GGUF, mmapped) bytes of such a
 // tensor registers them here, through the "ggml_backend_rocket_register_weight_source"
-// proc address; the loader must keep those bytes mapped for the tensor's lifetime.
+// proc address. The loader must keep those bytes mapped while the tensor lives, and must
+// unregister the tensor (data == nullptr) before it frees it.
 //
 // supports_buft then also accepts CPU_REPACK, supports_op declines any op one of whose
 // sources lives in a non-host buffer with no registered source, and graph_compute
-// points each such source's ->data at the registered bytes for the duration of the
-// split (restored on return), so every read of weight data in this backend -- the
-// fp16/int8/int4/MoE/CPU-fallback paths alike -- sees the original layout. Decode
-// (M < rocket_min_m) is declined by supports_op and stays on the CPU's repacked copy.
+// points each reading node's src at a private copy of that tensor, whose ->data is the
+// registered bytes, for the duration of the split (restored on every way out of it). So every
+// read of weight data in this backend -- the fp16/int8/int4/MoE/CPU-fallback paths alike --
+// sees the original layout. Decode (M < rocket_min_m) is declined by supports_op and stays on
+// the CPU's repacked copy.
+//
+// The model's own tensor is never written. It is shared by every context on the model, so
+// writing its ->data would hand the original bytes to another context's CPU split, which reads
+// them through the repacked kernels, and two rocket backends would restore each other's
+// pointer. A node belongs to one graph, and one graph is computed by one thread at a time.
+//
+// The scheduler reaches a repacked weight's op through its weight branch, which asks
+// supports_buft + supports_op and never op_offload (op_offload is only consulted for a host
+// buffer). So `--no-op-offload` does not keep a registered weight's matmul on the CPU.
 struct rocket_wsrc_entry {
     const void * data;
     size_t       nbytes;
@@ -6797,8 +7716,9 @@ static bool rocket_tensor_needs_source(const ggml_tensor * t) {
 }
 
 // Registered original bytes for t (offset for a view), or nullptr. The entry must still
-// describe the same tensor (name and size), so a stale registration from an earlier
-// model whose tensor struct was reused never hands out a dangling pointer.
+// describe the same tensor (name and size). That catches a tensor struct reused for a
+// DIFFERENT weight. It cannot catch the same model reloaded into a reused struct, whose names
+// and sizes all match, which is why the host must unregister before it frees.
 static const void * rocket_tensor_source(const ggml_tensor * t) {
     const ggml_tensor * base = t->view_src ? t->view_src : t;
     const size_t offs = t->view_src ? t->view_offs : 0;
@@ -6826,36 +7746,44 @@ static enum ggml_status ggml_backend_rocket_graph_compute(ggml_backend_t backend
     if (g_wsrc_count.load(std::memory_order_acquire) == 0) {
         return ggml_backend_rocket_graph_compute_impl(backend, cgraph);
     }
-    std::vector<std::pair<ggml_tensor *, void *>> swapped;
-    std::unordered_set<const ggml_tensor *> seen;
-    auto restore = [&]() {
-        for (auto it = swapped.rbegin(); it != swapped.rend(); ++it) it->first->data = it->second;
-    };
+    // One copy per distinct source, so two nodes that read one weight still share its pointer.
+    // Heap-held: a node keeps the address while the map grows.
+    std::unordered_map<const ggml_tensor *, std::unique_ptr<ggml_tensor>> copies;
+    struct src_slot { ggml_tensor * node; int j; ggml_tensor * orig; };
+    std::vector<src_slot> swapped;
+    // A guard rather than a call after the compute: a std::bad_alloc from the compute's scratch
+    // growth must not leave a node pointing at a copy that has been freed.
+    rocketraii::scope_guard restore([&] {
+        for (auto it = swapped.rbegin(); it != swapped.rend(); ++it) it->node->src[it->j] = it->orig;
+    });
     for (int i = 0; i < cgraph->n_nodes; i++) {
         ggml_tensor * node = cgraph->nodes[i];
+        // A no-op node never reads its sources' bytes here. A view of a weight is replaced
+        // where it is read, through its own view_src and offset.
+        if (node->op == GGML_OP_NONE || node->op == GGML_OP_RESHAPE || node->op == GGML_OP_VIEW
+            || node->op == GGML_OP_PERMUTE || node->op == GGML_OP_TRANSPOSE) {
+            continue;
+        }
         for (int j = 0; j < GGML_MAX_SRC; j++) {
             ggml_tensor * s = node->src[j];
-            if (!s || !seen.insert(s).second) continue;
-            if (!rocket_tensor_needs_source(s)) continue;
-            const void * p = rocket_tensor_source(s);
-            if (!p) {
-                if (node->op == GGML_OP_NONE || node->op == GGML_OP_RESHAPE || node->op == GGML_OP_VIEW
-                    || node->op == GGML_OP_PERMUTE || node->op == GGML_OP_TRANSPOSE) {
-                    continue;   // no-op nodes never read their source's bytes here
+            if (!s || !rocket_tensor_needs_source(s)) continue;
+            std::unique_ptr<ggml_tensor> & copy = copies[s];
+            if (!copy) {
+                const void * p = rocket_tensor_source(s);
+                if (!p) {
+                    GGML_LOG_ERROR("[rocket] %s: source %s of %s (%s) lives in a %s buffer with no registered "
+                                   "original bytes\n", __func__, s->name, node->name, ggml_op_name(node->op),
+                                   ggml_backend_buffer_name(s->view_src ? s->view_src->buffer : s->buffer));
+                    return GGML_STATUS_FAILED;
                 }
-                GGML_LOG_ERROR("[rocket] %s: source %s of %s (%s) lives in a %s buffer with no registered "
-                               "original bytes\n", __func__, s->name, node->name, ggml_op_name(node->op),
-                               ggml_backend_buffer_name(s->view_src ? s->view_src->buffer : s->buffer));
-                restore();
-                return GGML_STATUS_FAILED;
+                copy = std::make_unique<ggml_tensor>(*s);
+                copy->data = const_cast<void *>(p);
             }
-            swapped.emplace_back(s, s->data);
-            s->data = const_cast<void *>(p);
+            swapped.push_back({ node, j, s });      // recorded before the write, so it is undone
+            node->src[j] = copy.get();
         }
     }
-    const enum ggml_status st = ggml_backend_rocket_graph_compute_impl(backend, cgraph);
-    restore();
-    return st;
+    return ggml_backend_rocket_graph_compute_impl(backend, cgraph);
 }
 
 static enum ggml_status ggml_backend_rocket_graph_compute_impl(ggml_backend_t backend, ggml_cgraph * cgraph) {
@@ -6864,6 +7792,7 @@ static enum ggml_status ggml_backend_rocket_graph_compute_impl(ggml_backend_t ba
     if (rocket_diag_serialize()) diag_lk.lock();
     const int  n    = cgraph->n_nodes;
     const bool fuse = rocket_fuse_on();
+    ctx->graph_epoch++;   // retires the previous call's activation memo (rk_int_act, rk76_act)
 
     // ROCKET_DEBUG_GRAPH=1: one line per graph_compute call (per scheduler split)
     // listing its MUL_MATs + src1 -- to see whether Q/K/V (or other projections)
@@ -6915,7 +7844,8 @@ static enum ggml_status ggml_backend_rocket_graph_compute_impl(ggml_backend_t ba
                     for (int j = i + 1; j < n && ng < ROCKET_MAX_FUSE; j++) {
                         ggml_tensor * nj = cgraph->nodes[j];
                         if (!fused_done[j] && nj->op == GGML_OP_MUL_MAT
-                            && nj->src[1] == node->src[1] && rocket_node_fusable(nj)) {
+                            && nj->src[1] == node->src[1] && rocket_node_fusable(nj)
+                            && rocket_nodes_fuse_together(node, nj)) {
                             group[ng] = nj; gidx[ng] = j; ng++;
                         }
                     }
@@ -7025,26 +7955,31 @@ static const char * ggml_backend_rocket_device_get_name(ggml_backend_dev_t dev) 
 }
 // The part is DETECTED, not compiled in -- rocket_hw_current() is what the matmul dispatch
 // branches on -- so this is where llama.cpp's device list learns which SoC it is actually
-// running on. Formatted once into a static: the return type is a borrowed pointer with no
-// lifetime, and the profile does not change under a running process.
+// running on. Formatted once, in a static's initializer so that two threads asking first get
+// one finished string: the return type is a borrowed pointer with no lifetime, and the profile
+// does not change under a running process.
 static const char * ggml_backend_rocket_device_get_description(ggml_backend_dev_t dev) {
     (void)dev;
-    static char desc[96];   // headroom: the driver name is a build-time string
-    if (!desc[0]) {
-        const struct rocket_hw_profile * hw = rocket_hw_current();
-        char part[16] = "Rockchip";
-        if (hw && hw->name) {   // the profile spells it "rk3588"; the device list wants "RK3588"
-            size_t i = 0;
-            for (; i + 1 < sizeof(part) && hw->name[i]; i++) part[i] = (char)toupper((unsigned char)hw->name[i]);
-            part[i] = '\0';
+    struct desc_text {
+        char s[96];   // headroom: the driver name is a build-time string
+        desc_text() {
+            const struct rocket_hw_profile * hw = rocket_hw_current();
+            char part[16] = "Rockchip";
+            if (hw && hw->name) {   // the profile spells it "rk3588"; the device list wants "RK3588"
+                size_t i = 0;
+                for (; i + 1 < sizeof(part) && hw->name[i]; i++)
+                    part[i] = (char)toupper((unsigned char)hw->name[i]);
+                part[i] = '\0';
+            }
+            // Name the driver this build actually reaches, not a literal: the same source
+            // runs over mainline `rocket` and over the vendor `rknpu` BSP driver through an
+            // external submit provider, and a device listing that names the wrong one is
+            // worst on the BSP boards, where which kernel path is live is the whole question.
+            snprintf(s, sizeof(s), "%s NPU (%s)", part, rocket_driver_name());
         }
-        // Name the driver this build actually reaches, not a literal: the same source
-        // runs over mainline `rocket` and over the vendor `rknpu` BSP driver through an
-        // external submit provider, and a device listing that names the wrong one is
-        // worst on the BSP boards, where which kernel path is live is the whole question.
-        snprintf(desc, sizeof(desc), "%s NPU (%s)", part, rocket_driver_name());
-    }
-    return desc;
+    };
+    static const desc_text desc;
+    return desc.s;
 }
 // The NPU has no private memory -- it computes out of system DRAM through mapped BOs.
 // Reporting 0/0 is not the neutral answer it looks like: llama.cpp's device auto-fit reads
@@ -7147,13 +8082,39 @@ static int32_t rocket_src1_route_rank(const ggml_tensor * op) {
     return RK_PREC_F16;
 }
 
+// Does this MUL_MAT / MUL_MAT_ID declare an accumulator below F16, so that its fp16 routes take
+// the power-of-two weight pre-scale (rocket_weight_to_fp16_pow2)? Only an op rocket_prec_declines
+// admits reaches compute, so at compute this is an admitted BF16 declaration.
+static bool rocket_op_prescale(const ggml_tensor * op) {
+    const int32_t acc = ggml_get_op_params_i32(op, 0);
+    return acc != RK_PREC_UNDECLARED && acc < RK_PREC_F16;
+}
+
 // Does this MUL_MAT / MUL_MAT_ID declare a precision no route here meets?
 //
-// THE ACCUMULATOR. F32 or BF16 is declined. No matmul route guarantees an fp32 result: the fp16
-// route writes an fp16 C and, with ROCKET_KACC on (its default), sums the K-partials in fp16 on
-// the DPU; the RK3576's W8A8 route writes int8 through a per-column requant; and the bf16, int8
-// and int4 routes, which do write fp32 or int32, fall back to the fp16 route on a decline. An
+// THE ACCUMULATOR. F32 is declined. No matmul route guarantees an fp32 result: the fp16 route
+// writes an fp16 C and, with ROCKET_KACC on (its default), sums the K-partials in fp16 on the
+// DPU; the RK3576's W8A8 route writes int8 through a per-column requant; and the bf16, int8 and
+// int4 routes, which do write fp32 or int32, fall back to the fp16 route on a decline. An
 // accumulator declared F16 is met by all of them.
+//
+// BF16 is met by a ggml-QUANTIZED weight on the RK3588, and declined for every other weight.
+// What BF16 adds over F16 is range: fp16's 11-bit significand is wider than bf16's 8, so an fp16
+// route meets it wherever nothing overflows. Every route a quantized weight can take holds that:
+//   - the native MoE route sums each K-group's partial in int32 and combines them in fp32 on the
+//     host (rocket_matmul_int8_prepacked_gw), with no fp16 step;
+//   - the fp16 routes -- dense streaming, dense resident (ROCKET_QUANT_RESIDENT), and the MoE
+//     fallback for an expert the native route declines or cannot hold -- dequantize under the
+//     power-of-two pre-scale, which keeps the weight below 1 so every fp16 product sum, KACC
+//     partial and output is bounded by K. K is capped at RK_PRESCALE_MAX_K, fp16's largest
+//     finite value, so the bound is a guarantee and not a typical case;
+//   - the CPU fallback computes in f32.
+// A quantized weight never reaches the bf16, int8 or int4 modes or the fused group, which take
+// no pre-scale. An F16, F32 or BF16 weight does reach them, so it stays declined, and so does any
+// weight on the RK3576, whose only route quantizes to int8 through a per-column requant.
+// llama.cpp declares BF16 on every MUL_MAT and MUL_MAT_ID whose weight is NVFP4: the GGUF keeps
+// each tensor's global scale as a separate F32 tensor, so the raw product runs to fp16's limit and
+// past it. Hosts before a3869501 apply the scale in a later op; see THE QUANTIZATION SCALES.
 //
 // THE ACTIVATION. Declined when the declared rank is above rocket_src1_route_rank. llama.cpp
 // declares F32 for Mistral4's routed-expert down-projection, whose activation "can exceed F16
@@ -7165,9 +8126,27 @@ static int32_t rocket_src1_route_rank(const ggml_tensor * op) {
 // Walsh-Hadamard transform, O(n log n) a row and exact in f32; here it would be a dense n x n
 // fp16 GEMM. llama.cpp tags the rotation it applies around a QUANTIZED KV cache (-ctk / -ctv
 // with a quantized type) and DeepSeek's lightning indexer; with an F16 cache it builds none.
+//
+// THE QUANTIZATION SCALES. Declined. From llama.cpp a3869501 (2026-11-27) an NVFP4 or FP8 weight's
+// scale is an operand of the matmul itself (ggml_mul_mat_ext: src[2], and src[3] for the
+// activation's; ggml_mul_mat_id_ext: src[3] and src[4]), which ggml applies to the result. No route
+// here reads either, so a claimed op would return the unscaled product. Before that commit the
+// slots are always null.
+static bool rocket_op_has_scale(const ggml_tensor * op) {
+    const int first = op->op == GGML_OP_MUL_MAT_ID ? 3 : 2;
+    return op->src[first] || op->src[first + 1];
+}
+
 static bool rocket_prec_declines(const ggml_tensor * op) {
-    const int32_t acc = ggml_get_op_params_i32(op, 0);
-    if (acc != RK_PREC_UNDECLARED && acc < RK_PREC_F16) return true;
+    if (rocket_op_has_scale(op)) return true;
+    if (rocket_op_prescale(op)) {
+        const ggml_tensor * a = op->src[0];
+        const bool met = ggml_get_op_params_i32(op, 0) >= RK_PREC_BF16
+                      && ggml_is_quantized(a->type)
+                      && !rocket_rk3576_selected()
+                      && a->ne[0] <= RK_PRESCALE_MAX_K;
+        if (!met) return true;
+    }
     const int32_t src1 = ggml_get_op_params_i32(op, 3);
     if (src1 != RK_PREC_UNDECLARED && src1 < rocket_src1_route_rank(op)) return true;
     if (op->op == GGML_OP_MUL_MAT
@@ -7264,7 +8243,7 @@ static bool ggml_backend_rocket_device_supports_op_impl(ggml_backend_dev_t dev, 
                 // it on a higher floor (rocket_min_m_quant). Native int4/int8 modes
                 // re-quantize F16 weights, not ggml_is_quantized ones, so a_quant here is
                 // exactly the dequant path.
-                && M >= (a_quant ? rocket_min_m_quant() : rocket_min_m());
+                && M >= (a_quant ? rocket_min_m_quant(rocket_tensor_needs_source(a)) : rocket_min_m());
         }
         case GGML_OP_MUL_MAT_ID: {
             // MoE routed-expert FFN. The handler (ggml_backend_rocket_mul_mat_id)
@@ -7302,6 +8281,15 @@ static bool ggml_backend_rocket_device_supports_op_impl(ggml_backend_dev_t dev, 
                 && ggml_is_contiguous(a) && ggml_is_contiguous(b) && ggml_is_contiguous(op)
                 && a->ne[0] == b->ne[0]           // can_mul_mat (K matches)
                 && a->ne[3] == 1                  // as is 3D (one matrix per expert)
+                && a->ne[2] > 0                   // at least one expert
+                // The extents the handler indexes by, as ggml_mul_mat_id's own asserts state
+                // them: b's slot dim divides the routed slots (it broadcasts; the handler reads
+                // slot % b->ne[1]), and b, ids and dst agree on the tokens and have no batch dim.
+                && id->ne[0] > 0 && b->ne[1] > 0 && id->ne[0] % b->ne[1] == 0
+                && b->ne[2] == n_tokens && b->ne[3] == 1
+                && id->ne[2] == 1 && id->ne[3] == 1
+                && op->ne[0] == N && op->ne[1] == id->ne[0]
+                && op->ne[2] == n_tokens && op->ne[3] == 1
                 && (!a_quant || (K % ggml_blck_size(a->type) == 0))
                 && (K % 32 == 0) && (N % 16 == 0)
                 && K >= 64 && N >= 64
@@ -7324,12 +8312,13 @@ static bool ggml_backend_rocket_device_supports_op_impl(ggml_backend_dev_t dev, 
             // can be held in that regime. Two conditions, each of which is a loss and not
             // merely a wash when it fails:
             //
-            //  - A GGUF-QUANTIZED stack. Deleting the per-micro-batch host dequant IS the
-            //    win; an F16/F32/BF16 stack has no dequant to delete, so what is left is the
-            //    streaming route that measured 0.42-0.90x. It stays reachable via ROCKET_MOE=1.
-            //  - THE WHOLE STACK RESERVED, before the first ingest. See rk_moe_preflight_admit
-            //    for why partial residency is a cliff rather than a proportional win, and why
-            //    the grain is one weight stack.
+            //  - A GGUF-QUANTIZED stack. The native route deletes its per-micro-batch host dequant.
+            //    An F16/F32/BF16 stack has none to delete and takes the streaming route, whose gain
+            //    over the CPU's F16 kernel is not measured on today's form; ROCKET_MOE=1 takes it.
+            //  - THE WHOLE STACK RESERVED, before the first ingest (rk_moe_preflight_admit), or, for
+            //    a stack the budget cannot hold, enough rows an expert to stream
+            //    (rocket_moe_stream_rows). The grain is one weight stack either way: a stack half
+            //    ingested would stream at row counts where streaming loses.
             if (!a_quant || !rocket_moe_native_on()) return false;
             if ((K % 32) || (N % 32)) return false;   // int8 weight k-group AND N-group
             // TWO FLOORS, AND THEY ARE DIFFERENT QUESTIONS. n_tokens answers neither, and
@@ -7357,61 +8346,70 @@ static bool ggml_backend_rocket_device_supports_op_impl(ggml_backend_dev_t dev, 
             // while K * N is held constant. It is not: gpt-oss's expert GEMM is 2880x2880 and
             // DeepSeek-V2-Lite's is 2048x1408, 2.88x smaller at the SAME row count.
             //
-            // A row floor alone therefore cannot be right, and this is measured rather than
-            // argued. Mapping M_e -> (default / experts-on-CPU) over -p 512..2048 on both
-            // models, 100% resident and 0 streamed throughout [HW sweep 2026-08-27, RK1,
-            // 600 MHz pinned, governor performance]:
+            // A row floor alone therefore cannot be right, and the map shows it. Each cell is
+            // offloaded / experts-on-CPU in steady state (the one-time ingest excluded): on
+            // DeepSeek and gpt-oss one micro-batch of the prompt that gives that M_e, at -ub 2048;
+            // on Qwen3 pp2048 at -ub 256, 512 and 2048. Every placed stack is whole and resident,
+            // nothing streamed [HW sweep
+            // 2026-11-24, RK1, SPLL programmed, governor performance; DeepSeek and gpt-oss on the
+            // 1028 MHz part, Qwen3 on the 927.5 MHz part with 80 of its 144 stacks placed
+            // (RAM-bound) and the rest on the CPU]:
             //
-            //     DeepSeek  M_e= 72  0.94x     gpt-oss  M_e= 64  1.64x
-            //               M_e= 96  1.03-1.06x         M_e= 96  1.77x
-            //               M_e=144  1.22x              M_e=128  1.91x
-            //               M_e=192  1.31x              M_e=192  2.05x
+            //     MMAC a dispatch   DeepSeek-V2-Lite   gpt-oss-20b     Qwen3-30B-A3B
+            //          17           1.01x (M_e   6)
+            //          25                                              1.05x (M_e  16)
+            //       33-35           1.19x (M_e  12)    1.16x (M_e  4)
+            //          50                                              1.15x (M_e  32)
+            //       66-69           1.27x (M_e  24)    1.36x (M_e  8)
+            //     133-138           1.52x (M_e  48)    1.68x (M_e 16)
+            //     201-208           1.77x (M_e  72)                    1.22x (M_e 128)
+            //     531-554           1.71x (M_e 192)    2.55x (M_e 64)
             //
-            // (DeepSeek's cells are means of FOUR adjacent pairs -- that arm varies ~15% run to
-            // run there and these ratios sit within a few percent of 1.00; gpt-oss's are single
-            // pairs, whose margins are an order of magnitude outside the same spread.)
-            //
-            // gpt-oss WINS at M_e=64 while DeepSeek LOSES at M_e=72, so any row floor low enough
-            // to admit the first admits the second: no value of a row floor separates them. Work per
-            // dispatch does, and the cells sort by it with no overlap on both architectures at once:
-            // the one clear loser at 2.08e8 MACs, a MARGINAL 1.049x boundary cell at 2.77e8 (eight
-            // pairs, 0.94-1.08), every materially winning cell at or over 4.15e8. The threshold below
-            // is the geometric midpoint of that last gap.
+            // At M_e 16 gpt-oss reads 1.68x and Qwen3 1.05x. The row count at which each model
+            // crosses into a material win runs from under 4 (gpt-oss) through 6-12 (DeepSeek) to
+            // 16-32 (Qwen3), so no row floor serves all three. In work a dispatch the same
+            // crossings fall at under 33, 17-35 and 25-50 MMAC, and one threshold does.
             //
             // AND THE BAR IS MATERIALITY, NOT > 1.00, because the one-time expert ingest is charged
-            // ONLY IF THIS GATE ACCEPTS -- so the gate is the one place it can be avoided. An offload
-            // at ratio r saves 1 - 1/r of prefill wall against a fixed ingest. When this was fitted
-            // the ingest was ~32 s, and the 1.049x cell did not repay its own admission until
-            // ~16600 tokens of prefill at that micro-batch size, against ~4800 at 1.22x and ~2100
-            // at gpt-oss's 1.64x. The faster ingest (~18 s on DeepSeek-V2-Lite, ~21 s on
-            // gpt-oss-20b, 0.47x and 0.51x the earlier pack) scales those to ~7700, ~2300 and
-            // ~1100 [host-computed]. The bar is unchanged: a workload that really does prefill
-            // that much at 768-1250 tokens a micro-batch sets ROCKET_MOE_MIN_WORK=240 and takes
-            // it.
+            // ONLY IF THIS GATE ACCEPTS -- so the gate is the one place it can be avoided. An
+            // offload at ratio r saves 1 - 1/r of prefill wall against that fixed ingest, 14-26 s
+            // on these three models. Qwen3 at 25 MMAC (1.05x) repays its ingest only after ~9400
+            // tokens of prefill at that micro-batch size; the next points up, 33-35 MMAC
+            // (1.16-1.19x), repay theirs in ~1500-2000, and Qwen3 at 50 MMAC in ~3400
+            // [host-computed]. The default, 30 MMAC, sits in that gap. Its one placement
+            // difference from a floor at 24, the geometric midpoint of DeepSeek's 17-35 bracket,
+            // is Qwen3-30B-A3B at 256-319 tokens a micro-batch, which 30 keeps on the CPU;
+            // ROCKET_MOE_MIN_WORK=24 takes that cell.
             //
-            // The FORM is derived; the NUMBER is fitted on two architectures, and it is where a
-            // third one gets tested. What the form does not carry is rate_cpu: gpt-oss at
-            // 5.31e8 wins 1.64x where DeepSeek at 5.54e8 wins 1.31x -- same work per dispatch,
-            // different margin, because their CPU kernels differ (MXFP4 against Q4_K). So treat
-            // the threshold as a measured boundary between two points, not as a bound.
+            // The FORM is derived; the NUMBER is fitted on three architectures. What the form does
+            // not carry is rate_cpu, or residency: at matched work gpt-oss and DeepSeek read 1.16x
+            // and 1.19x at 33-35 MMAC but 2.55x and 1.71x at 531-554, a gap that grows with work
+            // because their CPU kernels differ (MXFP4 against Q4_K), and Qwen3's partial residency
+            // dilutes its whole curve. So treat the threshold as a measured boundary between
+            // points, not as a bound.
             //
-            // WHICH FLOOR BINDS IS PER ARCHITECTURE, and on gpt-oss floor 2 never does: at the
-            // smallest micro-batch that offloads at all (n_tokens=512, rocket_moe_min_tokens)
-            // it is already at M_e=64 and 531 MMAC, and floor 2 would first bind at M_e=41 --
-            // which floor 1 has excluded. So adding floor 2 leaves gpt-oss placement untouched
-            // by construction, not only by measurement. On DeepSeek-V2-Lite it binds from
-            // M_e >= 118, i.e. past ~1250 tokens in a micro-batch.
+            // WHICH FLOOR BINDS IS PER ARCHITECTURE. gpt-oss (4 of 32, 2880x2880): the token
+            // floor and the row floor meet at n_tokens 128 (M_e 16, 133 MMAC); the work floor
+            // would bind only at M_e 4. DeepSeek-V2-Lite (6 of 64, 2048x1408): the row floor, at
+            // n_tokens 171 (M_e 16, 46 MMAC). Qwen3-30B-A3B (8 of 128, 2048x768): the work
+            // floor, at n_tokens 320 (M_e 20, 31.5 MMAC). Inkling-2-Mini (8 of 128, gate_up
+            // 2304x2304, down 1152x2304): the row floor, at n_tokens 256 (85 and 42 MMAC).
             const int64_t moe_n_used   = id->ne[0];
-            const int64_t moe_n_expert = a->ne[2];
-            if (moe_n_expert <= 0) return false;
+            const int64_t moe_n_expert = a->ne[2];   // > 0: in `computable`
             const int64_t moe_m_e = n_tokens * moe_n_used / moe_n_expert;
             if (moe_m_e < rocket_moe_m_bucket_env()) return false;
             // M_e <= n_tokens * n_used (a few thousand) and K * N <= ~1e7, so the product is
             // comfortably inside int64 for any shape a real MoE produces.
             if (moe_m_e * K * N < (int64_t)rocket_moe_min_work_mmac() * 1000000) return false;
             const std::string moe_key = rocket_weight_key(a);
+            if (moe_key.empty()) return false;        // nothing to reserve or to key the ledger on
+            // A stack the pre-flight does not admit streams where its experts receive enough rows
+            // (rocket_moe_stream_rows), and stays on the CPU below that. The reservation is
+            // process-wide and permanent; this half is per micro-batch, and moving a streamed op
+            // between backends costs nothing, because it holds nothing.
+            const bool moe_streams = rocket_moe_stream_rows() > 0 && moe_m_e >= rocket_moe_stream_rows();
             bool moe_admitted = false;
-            if (rk_moe_preflight_decided(moe_key, &moe_admitted)) return moe_admitted;
+            if (rk_moe_preflight_decided(moe_key, &moe_admitted)) return moe_admitted || moe_streams;
             const int moe_group = rocket_moe_pick_group((int)K, (int)N);
             if (moe_group <= 0) return false;         // no legal K-group -> fp16 route only
             // The buffer is what ROCKET_MOE_CHARGE_ALL_SOURCE charges: llama.cpp mmaps
@@ -7421,7 +8419,8 @@ static bool ggml_backend_rocket_device_supports_op_impl(ggml_backend_dev_t dev, 
             const void * src_buf   = (const void *)a->buffer;
             const size_t src_buf_b = a->buffer ? ggml_backend_buffer_get_size(a->buffer) : 0;
             return rk_moe_preflight_admit(moe_key, K, N, a->ne[2],
-                                          moe_group, (size_t)a->nb[2], src_buf, src_buf_b);
+                                          moe_group, (size_t)a->nb[2], src_buf, src_buf_b)
+                || moe_streams;
         }
         case GGML_OP_FLASH_ATTN_EXT: {
             // Offload the fused attention op (LLM prefill). Gate exactly what the handler
@@ -7447,13 +8446,16 @@ static bool ggml_backend_rocket_device_supports_op_impl(ggml_backend_dev_t dev, 
             // The mask is OPTIONAL to the handler and the driver (NULL = unmasked,
             // rocket_attn.h), and an ENCODER's self-attention passes none: whisper.cpp's
             // audio encoder and the vision encoders behind mtmd build ggml_flash_attn_ext
-            // with src[3] NULL. Unmasked ops are admitted only under
-            // ROCKET_FLASH_ATTN_UNMASKED=1, because at the one shape measured the offload
-            // is not a win: whisper small (12 heads, d=64, T=n_kv=1500) reads the same CPU
-            // core-seconds as the CPU kernel it replaces (16.2 -> 16.1 on a 20 s window)
-            // and +36% encode wall, since the [T,n_kv] scores round-trip through the host
-            // softmax and at d=64 that traffic costs what the QK/AV MACs save [HW sweep
-            // 2026-09-03, RK3588 600 MHz]. A masked (LLM decoder) op is gated as before.
+            // with src[3] NULL, and whisper.cpp's decoder cross-attention does too. They are
+            // admitted by default (ROCKET_FLASH_ATTN_UNMASKED=0 declines them) under the same
+            // n_tokens and n_kv floors as a masked op. Whisper's encoder (d=64, T=n_kv=1500)
+            // encodes in 0.92-0.93x the declined time on tiny, 0.80-0.81x on base and
+            // 0.72x on small; whisper-cli on a 176 s clip (beam 5, whose prompt passes of 16+
+            // tokens also offload the cross-attention) runs in 0.995x / 0.92x / 0.88x the
+            // wall at 0.92x / 0.83x / 0.78x the core-seconds, transcripts byte-identical
+            // [HW sweep 2026-11-22, RK3588 at 927.5 MHz, SPLL programmed, 4 threads on the
+            // A76s]. The vision encoders measured here (SigLIP, d=72) fail the head_dim
+            // alignment below and stay on the CPU either way.
             const ggml_tensor * m = op->src[3];
             if (!rocket_flash_attn_on() || !q || !k || !v) return false;
             if (!m && !rocket_flash_attn_unmasked()) return false;
@@ -7491,6 +8493,11 @@ static bool ggml_backend_rocket_device_supports_op_impl(ggml_backend_dev_t dev, 
             // extra term in the denominator) — but do that only if the offload is a WIN on a
             // sink-carrying model, which on gpt-oss it is not.
             if (op->src[4]) return false;
+            // EVERY LATER SOURCE, for the same reason. ggml_flash_attn_ext_rows (ggml 1.0.0) puts
+            // a K/V row selector in src[5]: mask column i then reads row kv_rows[i] of K and V,
+            // which the dense gather below does not, so the mask would be applied to the wrong
+            // rows. A source this handler has never heard of changes what the op computes.
+            for (int s = 5; s < GGML_MAX_SRC; s++) if (op->src[s]) return false;
             // THE ACCUMULATOR DECLARATION (op_params[3]) IS ACCEPTED, AND ITS RANGE IS GUARDED.
             // llama.cpp declares F32 on every FLASH_ATTN_EXT it builds, whatever the model, and
             // every FA measurement here (perplexity equal to the CPU's, the 1.25-1.50x
@@ -7504,7 +8511,7 @@ static bool ggml_backend_rocket_device_supports_op_impl(ggml_backend_dev_t dev, 
             // the host. Its fp16 rounding is the reference's; its fp16 RANGE is guarded: a
             // scaled Q element or a scaled logit past 65504 sends the op to the full-precision
             // host reference (see ggml_backend_rocket_flash_attn), because the score surface
-            // saturates there rather than reading inf. test-rocket-fa scores a raw q.k of
+            // writes 65504 or inf there. test-rocket-fa scores a raw q.k of
             // 60000-135000 on the NPU and a scaled logit past 65504 on that reference, both
             // against a double oracle.
             float max_bias = 0.0f;
@@ -7524,17 +8531,22 @@ static bool ggml_backend_rocket_device_supports_op_impl(ggml_backend_dev_t dev, 
                 && ggml_is_contiguous(op)
                 && q->ne[3] == 1 && k->ne[3] == 1   // no batch dim (LLM prefill)
                 && k->ne[0] == head_dim             // K matches Q on the QK contraction (DK)
-                && op->ne[0] == dv                  // dst head dim is the value dim (DV)
+                // dst is [dv, n_head, n_tokens]: the scatter writes every (head, token) row.
+                && op->ne[0] == dv && op->ne[1] == n_head
+                && op->ne[2] == n_tokens && op->ne[3] == 1
                 // V's KV extents must match K's: the handler reads V as
                 // [n_kv_heads][dv][n_kv] (v->nb[1] over n_kv, v->nb[2] over n_kv_heads).
-                && v->ne[1] == n_kv && v->ne[2] == n_kv_heads
+                && v->ne[1] == n_kv && v->ne[2] == n_kv_heads && v->ne[3] == 1
                 && head_dim % 32 == 0                // QK contraction alignment (DK)
                 && dv % 16 == 0                      // AV output alignment (DV)
                 && n_kv_heads > 0                    // guard the GQA modulo (div-by-zero)
                 && n_head % n_kv_heads == 0          // GQA group divides cleanly
                 // The mask gather reads m[t in 0..n_tokens, j in 0..n_kv]; require it to
-                // span at least that (ggml pads ne[1] up to GGML_KQ_MASK_PAD, so >=).
-                && (!m || (m->ne[0] >= n_kv && m->ne[1] >= n_tokens))
+                // span at least that (ggml pads ne[1] up to GGML_KQ_MASK_PAD, so >=). One mask
+                // serves every head: ggml also admits a per-head mask (m->ne[2] dividing
+                // n_head), whose other slices the gather would never read.
+                && (!m || (m->ne[0] >= n_kv && m->ne[1] >= n_tokens
+                           && m->ne[2] == 1 && m->ne[3] == 1))
                 && n_tokens >= rocket_flash_attn_min_t()    // decode (1 token) stays on CPU
                 && n_kv >= rocket_flash_attn_min_kv();       // short context stays on CPU (parity below ~1K)
         }
@@ -7552,21 +8564,19 @@ static bool ggml_backend_rocket_device_supports_op_impl(ggml_backend_dev_t dev, 
 // dropped. We still only run MUL_MAT (supports_op) and still hand out cpu buffers
 // (get_buffer_type), so this changes whether inputs are copied, not op placement.
 //
-// CONSEQUENCE FOR QUANTIZED WEIGHTS: the scheduler only assigns a weight's
-// matmul to this backend when the weight's buffer is host (it picks the highest-prio
-// backend whose supports_buft + supports_op both accept it, then falls back to the CPU's
-// op_offload, which also gates on is_host). With ggml-cpu's repack extra-buffer-type
-// enabled (the GGML_CPU_REPACK build option, on by default), quantized weights are loaded
-// into a non-host "CPU_REPACK" buffer for the CPU's fast repacked kernels, so this returns
-// false for them and their prefill stays on the CPU. To prefill a quantized GGUF on the NPU
-// (dequant->fp16, see rocket_weight_to_fp16), turn the host's repack off so the weights stay in
-// a host (CPU_Mapped) buffer: `-nr` / `--no-repack` (llama-bench `--repack 0`), which sets
-// use_extra_bufts, or a GGML_CPU_REPACK=OFF build. The runtime flag leaves a CPU-only run its
-// repack, worth 1.3-1.7x on quantized prefill. F16 weights are never repacked.
+// QUANTIZED WEIGHTS AND THE CPU REPACK: with ggml-cpu's repack extra-buffer-type enabled
+// (the GGML_CPU_REPACK build option, on by default), quantized weights are loaded into a
+// non-host "CPU_REPACK" buffer, in an interleaved layout for the CPU's repacked kernels. This
+// accepts that buffer type, but supports_op declines an op on such a weight unless the host
+// registered the weight's original bytes (ggml_backend_rocket_register_weight_source, see the
+// repacked-weight sources), and graph_compute then reads those. No stock host registers
+// them, so with llama.cpp the prefill of a repacked weight stays on the CPU. To prefill a
+// quantized GGUF on the NPU there (dequant->fp16, see rocket_weight_to_fp16), turn the host's
+// repack off so the weights stay in a host (CPU_Mapped) buffer: `-nr` / `--no-repack`
+// (llama-bench `--repack 0`), which sets use_extra_bufts, or a GGML_CPU_REPACK=OFF build. The
+// runtime flag leaves a CPU-only run its repack, worth 1.3-1.7x on quantized prefill. F16
+// weights are never repacked.
 static bool ggml_backend_rocket_device_supports_buft(ggml_backend_dev_t dev, ggml_backend_buffer_type_t buft) {
-    // CPU_REPACK is accepted too: an op on a repacked weight is still declined by
-    // supports_op unless the loader registered the weight's original bytes (see
-    // ggml_backend_rocket_register_weight_source), and graph_compute reads those.
     (void)dev; return ggml_backend_buft_is_host(buft) || rocket_buft_is_repack(buft);
 }
 
@@ -7705,13 +8715,14 @@ ggml_backend_reg_t ggml_backend_rocket_reg(void) {
 
 // Parse an MB-budget env knob into bytes, the one parser every MB knob goes through. The
 // value must be a whole non-negative decimal number and nothing else (surrounding whitespace
-// is allowed): "128junk", "-1", "" and a number past strtoll's range are refused with a
-// warning naming the knob, and the caller keeps its default. "auto" is refused SILENTLY,
-// because the knobs that accept it resolve it themselves on a false return. The value is
-// capped (far past any real RAM) so the MB->bytes multiplication cannot overflow size_t.
-// 0 stays the documented "unlimited".
+// is allowed): "128junk", "-1", "   " and a number past strtoll's range are refused with a
+// warning naming the knob, and the caller keeps its default. Two values are refused SILENTLY:
+// an unset or empty one, which is the set-but-empty rule above applied once for every MB
+// knob, and "auto", because the knobs that accept it resolve it themselves on a false return.
+// The value is capped (far past any real RAM) so the MB->bytes multiplication cannot overflow
+// size_t. 0 stays the documented "unlimited".
 static bool rocket_parse_mb_budget(const char * name, const char * e, size_t * out_bytes) {
-    if (!e) return false;
+    if (!e || !*e) return false;
     const char * p = e;
     while (isspace((unsigned char)*p)) p++;
     if (strncmp(p, "auto", 4) == 0) {
@@ -7849,6 +8860,7 @@ ggml_backend_t ggml_backend_rocket_init(void) {
                                                         : ((size_t)256 << 20);  // minimal floor
                 if (avail) ctx->cache_budget = budget;            // 0 avail -> keep default
                 ctx->resident_floor_bytes = reserve;              // runtime OOM guard
+                ctx->resident_holds_source = !rocket_f16_resident_on();
                 // rocket_log channel (not GGML_LOG_*) so ROCKET_LOG_STDERR shows this
                 // budget decision even under a host that silences ggml (llama-bench).
                 ROCKET_LOGI("[rocket] %s=auto -> resident budget %zuMB "
@@ -7867,9 +8879,33 @@ ggml_backend_t ggml_backend_rocket_init(void) {
             }
         }
     }
-    // ROCKET_INT8_CACHE_MB: resident rotated-int8 weight budget in MB (0 = unlimited).
-    if (const char * e = getenv("ROCKET_INT8_CACHE_MB")) {
-        size_t b; if (rocket_parse_mb_budget("ROCKET_INT8_CACHE_MB", e, &b)) ctx->int8_cache_budget = b;
+    // ROCKET_INT8_CACHE_MB: the int8 weight budget in MB, which each int8 cache charges its own
+    // bytes against (rk_int8_budget_admits). N sets an N-MB budget and 0 removes it. Unset, empty
+    // or "auto" (the default) sizes it the way ROCKET_F16_RESIDENT=auto sizes its own --
+    // MemAvailable at init less rocket_auto_budget_reserve() -- but never below the fixed
+    // RK_INT8_BUDGET_BASE (4096 MB) it replaced, and the bytes past that base are admitted only
+    // while MemAvailable stays above the reserve. The fixed 4096 MB held 141 of Ministral-3-8B's
+    // 235 int8 weights (4094 of 6940 MB) and cost 9.7-10.4% at pp512 against no budget, 5.6-9.0%
+    // on Qwen3.5-9B (125 weights held) [HW sweep 2026-11-21, RK1 32 GB at 1028 MHz, SPLL
+    // programmed, ROCKET_INT8_RESIDENT=1]. A board with less free RAM than base + reserve keeps
+    // the 4096 MB budget it had. Computed only when ROCKET_INT8 is on, the routes' one opt-in.
+    {
+        const char * e = getenv("ROCKET_INT8_CACHE_MB");
+        size_t b;
+        if (e && *e && strcmp(e, "auto") != 0) {
+            if (rocket_parse_mb_budget("ROCKET_INT8_CACHE_MB", e, &b)) ctx->int8_cache_budget = b;
+        } else if (rocket_int8_mode_on()) {
+            const size_t avail   = rocket_meminfo_bytes("MemAvailable");
+            const size_t reserve = rocket_auto_budget_reserve();
+            if (avail > reserve && avail - reserve > RK_INT8_BUDGET_BASE) {
+                ctx->int8_cache_budget = avail - reserve;
+                ctx->int8_floor_bytes  = reserve;
+            }
+            ROCKET_LOGI("[rocket] ROCKET_INT8_CACHE_MB=auto -> int8 weight budget %zuMB "
+                        "(MemAvailable %zuMB - reserve %zuMB, floor %zuMB)\n",
+                        ctx->int8_cache_budget >> 20, avail >> 20, reserve >> 20,
+                        RK_INT8_BUDGET_BASE >> 20);
+        }
     }
     // ROCKET_INT4_CACHE_MB: int4 weight budget in MB (0 = unlimited). Caps BOTH the
     // one-shot host int4 cache and the resident int4 NPU-BO total (the nibble-packed
@@ -7992,10 +9028,13 @@ void ggml_backend_rocket_set_n_threads(ggml_backend_t backend, int n_threads) {
 
 #ifdef GGML_BACKEND_DL
 // The op ORDINALS this .so was compiled with must name the same ops in the host's ggml, and
-// nothing else checks that. GGML_BACKEND_API_VERSION does not move when ggml inserts an op, and
-// an insert shifts every ordinal after it: ggml 0.15 added COL2IM_1D ahead of FLASH_ATTN_EXT
-// (73 -> 74), so a .so built against whisper.cpp 1.8.6 loads into 1.9.x, passes the version
-// check, keeps offloading MUL_MAT (29, unmoved) and never recognizes an attention op again.
+// nothing else checks that. GGML_BACKEND_API_VERSION does not move when ggml inserts or removes
+// an op, and either shifts every ordinal after it. ggml 0.15 added COL2IM_1D ahead of
+// FLASH_ATTN_EXT (73 -> 74), so a .so built against whisper.cpp 1.8.6 loads into 1.9.x, passes
+// the version check, keeps offloading MUL_MAT (29, unmoved there) and never recognizes an
+// attention op again. ggml 1.0.0 removed ADD1 ahead of MUL_MAT and DIAG_MASK_INF/ZERO ahead of
+// FLASH_ATTN_EXT, so MUL_MAT moves 29 -> 28 and FLASH_ATTN_EXT 74 -> 71: a .so built before it
+// would take the host's MUL_MAT_ID for MUL_MAT.
 // ggml_op_name reads the HOST's name table, so asking it to name our ordinals compares the two
 // enums at every op the backend switches on. (Every ordinal here is under 80 and every host
 // ggml this builds against has more ops than that, so the lookup stays in the host's table.)

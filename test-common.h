@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: MIT
 // Copyright (C) 2026 The ggml-rocket authors
 //
 // Scaffolding shared by the standalone gates.
@@ -35,6 +35,26 @@
 static inline bool rk_is_rk3576(void) {
     const struct rocket_hw_profile * hw = rocket_hw_current();
     return hw && hw->name && strcmp(hw->name, "rk3576") == 0;
+}
+
+// ggml_mul_mat / ggml_mul_mat_id without a weight scale, on any ggml. From llama.cpp a3869501 the
+// constructors abort on an NVFP4 weight that carries none, and the unscaled product is what the
+// backend's NVFP4 routes compute. The constructors read the weight's extents only, so it is built
+// as F32 and its type put back.
+static inline ggml_tensor * rk_mul_mat(ggml_context * ctx, ggml_tensor * a, ggml_tensor * b) {
+    const ggml_type t = a->type;
+    a->type = GGML_TYPE_F32;
+    ggml_tensor * dst = ggml_mul_mat(ctx, a, b);
+    a->type = t;
+    return dst;
+}
+static inline ggml_tensor * rk_mul_mat_id(ggml_context * ctx, ggml_tensor * as, ggml_tensor * b,
+                                          ggml_tensor * ids) {
+    const ggml_type t = as->type;
+    as->type = GGML_TYPE_F32;
+    ggml_tensor * dst = ggml_mul_mat_id(ctx, as, b, ids);
+    as->type = t;
+    return dst;
 }
 
 // dst = mul_mat(W, X) on `backend`. W is [K,N] of `wtype` (F16 / BF16 / F32), X is F32
@@ -103,13 +123,15 @@ static inline bool rk_run_mul_mat(ggml_backend_t backend, ggml_type wtype,
 // bad only if it misses BOTH tolerances at once -- a large absolute error alone is the
 // rounding of a big value, a large relative error alone is a near-zero reference. Any
 // non-finite element is bad outright. `max_abs` / `max_rel` / `nbad` may be null.
+// `abs_tol` is the absolute tolerance; 0.5 is the bar every caller uses unless it states
+// why its route's noise sits higher.
 //
 // The cosine over the flattened tile is the summary because it weights every output
 // element equally, which is what the next layer sees. It is also the bar the integer
 // routes are read against: they are not bit-faithful to fp32 and never claim to be.
 static inline double rk_compare(const std::vector<float> & ref, const std::vector<float> & got,
                                 float * max_abs = nullptr, float * max_rel = nullptr,
-                                long * nbad = nullptr)
+                                long * nbad = nullptr, float abs_tol = 0.5f)
 {
     double dot = 0, na = 0, nb = 0;
     float ma = 0, mr = 0; long bad = 0;
@@ -120,7 +142,7 @@ static inline double rk_compare(const std::vector<float> & ref, const std::vecto
         const float rd = ad / (fabsf(ref[i]) + 1e-6f);
         if (ad > ma) ma = ad;
         if (rd > mr) mr = rd;
-        if (ad >= 0.5f && rd >= 0.05f) bad++;
+        if (ad >= abs_tol && rd >= 0.05f) bad++;
     }
     if (max_abs) *max_abs = ma;
     if (max_rel) *max_rel = mr;

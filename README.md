@@ -19,11 +19,11 @@ ggml hosts, such as transcribe.cpp, a multi-model speech-to-text library. Point
 It runs the Whisper encoder end to end on the NPU, and the prefill of Gemma-4, Qwen3.5, Qwen3.6,
 Llama-3.2, Phi-4, Ministral and more.
 
-Decode stays on the CPU. It is small-`M` work, and below `ROCKET_MIN_M` (default 32 rows) the
-per-call dispatch and weight packing outweigh the NPU's per-row advantage. The threshold keeps
-llama.cpp's single-row GEMV decode on the CPU, which is bound by the DDR bandwidth the NPU shares
-with the CPU. It also keeps batched decode there: whisper.cpp's default beam search presents 5
-rows per step, far below the 32-row threshold.
+Decode stays on the CPU. A decode step is single-row work, bound by the DDR bandwidth the NPU
+shares with the CPU. Behind a boot loader that programs [SPLL](#terms), the NPU's three
+cores read weights at 1.0-1.4x the CPU decoder's rate [host-computed]. An offloaded step
+adds a dispatch, a weight pack and a de-tile to that read, and an NPU decode is not characterized
+end to end. `ROCKET_MIN_M` (default 24 rows) keeps decode and short prompts on the CPU.
 
 The backend links `librocketnpu`, which the `rocket-userspace` project builds and which also runs
 on its own. The build expects the checkouts side by side:
@@ -35,228 +35,277 @@ on its own. The build expects the checkouts side by side:
   ggml-rocket/        # this project
 ```
 
-[API.md](API.md) is the tuning reference. It holds:
+The other documents in this repository are:
 
-- The complete per-model benchmarks
-- The [recommended configuration](API.md#recommended-configurations) for each workload (chat,
-  agentic, RAG, MoE), with the RAM each needs
-- Every `ROCKET_*` [environment variable](API.md#environment-variables)
-- The diagnostic logging channel and the implementation notes
+- [TUNING.md](TUNING.md): the configuration for each workload, and what each setting is worth
+- [MODELS.md](MODELS.md): the results and accuracy for each model and precision
+- [MOE.md](MOE.md): mixture-of-experts models, their placement and their memory budget
+- [RK3576.md](RK3576.md): the backend on the RK3576
+- [API.md](API.md): every `ROCKET_*` environment variable, the diagnostic logging, the precision
+  declarations and the implementation notes
+- [MEASUREMENTS.md](MEASUREMENTS.md): how each figure in these documents was measured
+
+## Quick start
+
+These commands build llama.cpp and the backend side by side, then run a prompt with the NPU
+prefilling it. They need an RK3588 board with the `rocket` driver loaded, as
+[Requirements](#requirements) describes.
+
+```sh
+# 1. latest llama.cpp, shared + DL-capable ggml
+cd <workspace>     # the dir holding ggml-rocket/
+git clone https://github.com/ggml-org/llama.cpp
+cmake -S llama.cpp -B llama.cpp/build -DGGML_BACKEND_DL=ON -DBUILD_SHARED_LIBS=ON
+cmake --build llama.cpp/build -j
+
+# 2. libggml-rocket.so against llama.cpp's BUNDLED ggml
+cd ggml-rocket
+cmake -S . -B build-dl -DGGML_ROCKET_DL=ON -DHOST_DIR=$PWD/../llama.cpp
+cmake --build build-dl -j      # if needed: -DGGML_LIB_DIR=/abs/path
+
+# 3. run with the NPU backend loaded (-ngl 0; ACCEL offload is BLAS-style, scheduler-driven)
+GGML_BACKEND_PATH=$PWD/build-dl/libggml-rocket.so \
+  sudo -E ../llama.cpp/build/bin/llama-cli \
+    -m /path/to/gemma4/gemma-4-12b-it-F16.gguf \
+    -p "Explain the RK3588 NPU in two sentences." \
+    -n 64 -c 4096 -ngl 0 -b 512
+```
+
+Run it under `sudo -E`: `/dev/accel/accel0` needs privilege, and `-E` keeps `GGML_BACKEND_PATH`
+in the environment. The startup log lists a `ROCKET` device whose description names the detected
+part and driver, such as `RK3588 NPU (mainline rocket driver)`. Cap `-c` so that the weights and
+the KV cache fit in RAM.
+
+An F16 GGUF takes the fp16 [route](#terms) with no conversion. A quantized GGUF (`Q8_0`, `Q4_K`,
+`Q6_K` and the rest) also prefills on the NPU, dequantized to fp16 on the fly, with no whole-model
+F16 copy. A BF16 GGUF converts to fp16 on every micro-batch, at ~0.55-0.6x the fp16 prefill rate,
+so convert it once with `llama-quantize in.gguf out.gguf f16`.
+
+> [!NOTE]
+> A quantized GGUF can prefill 1.4-1.6x as fast if you give it RAM. The setting is off by default:
+> `ROCKET_QUANT_RESIDENT=auto` uses the free RAM, and `ROCKET_QUANT_RESIDENT=2600` uses at most
+> 2600 MB. [RAM for prefill speed](#ram-for-prefill-speed) gives each model's cost.
+
+> [!CAUTION]
+> For a quantized GGUF, turn the host's weight repack off: pass `-nr` (`--no-repack`), or
+> `--repack 0` to `llama-bench`. With the repack on, the quantized weights stay on the CPU, and
+> nothing reports it.
+>
+> The CPU backend repacks quantized weights into a non-host `CPU_REPACK` buffer for its own
+> SIMD kernels. ggml's scheduler offloads only an op whose weight is in a host buffer. A host
+> built with `-DGGML_CPU_REPACK=OFF` also works, but it removes the repack from CPU-only runs
+> too. At 256 rows on 4 threads, the repack is worth 1.6-1.8x on `Q4_K_M` prefill and 2.2x on `Q8_0`
+> [HW sweep 2026-11-29]. Confirm the offload with `ROCKET_MM_PROFILE=1`.
+>
+> A host that registers each repacked weight's original bytes with the backend can leave the
+> repack on, but llama.cpp and whisper.cpp do not register them.
+> [API.md](API.md#repacked-weights) describes the call.
+
+Gemma-4's chat template needs `--jinja`, or use `llama-completion -no-cnv` for raw prompt
+completion. [TUNING.md](TUNING.md) gives the settings for each workload.
 
 ## What runs on the NPU
 
 The backend offloads the ops that dominate prefill, and the CPU backend computes every other op:
 
-- **`MUL_MAT`**: the prefill GEMMs. If `M >= ROCKET_MIN_M` and the shape aligns (`K%32`,
-  `N%16`, `K>=64`, `N>=64`), the backend [claims](#terms) an F16 or F32 weight's matmul. Quantized
-  weights (`Q8_0`, `Q4_K`, `Q6_K` and the rest) also offload, dequantized to fp16 on the fly.
-  Decode (`M=1` GEMV) runs on the CPU.
-- **`FLASH_ATTN_EXT`**: prefill attention, on the NPU by default at `n_kv >= 1024`. On
-  Ministral-3-3B F16 its perplexity is within 0.03% of the CPU backend's attention. On
-  Gemma-4-12B F16 it measured parity with the CPU backend's flash attention at 1K context. It
-  measured 1.07x at 4K, 1.50x at 8K and 1.25x at 16K [HW sweep 2026-06].
-
-  **Not characterized:** these ratios on the current build of the attention
-  [route](#terms).
-- **`MUL_MAT_ID`**: MoE routed experts, on the NPU by default as
-  [native-quant experts](#terms), for a quantized expert stack that meets two conditions. The
-  [pre-flight](#terms) must fit an estimate of the whole `[K, N, n_expert]` stack's footprint
-  in the budget before any conversion. The per-expert GEMM must also do enough work to repay its
-  own dispatch.
-
-  On gpt-oss-20b the offload gives 1.9x the CPU backend's prefill at `pp2048`, against a CPU
-  backend with its weight repack on [HW sweep 2026-09-29]. A stack that fails either condition
-  runs whole on the CPU, so the default never falls below the experts-on-CPU baseline. The
-  first prefill of each `llama_context` converts the experts once: ~21 s on gpt-oss-20b and
-  ~18 s on DeepSeek-V2-Lite. See [MoE and MLA models](API.md#moe-and-mla-models).
+- **`MUL_MAT`**: the prefill GEMMs. The backend [claims](#terms) a matmul with an F16, F32 or
+  quantized weight if `M >= ROCKET_MIN_M` and the shape aligns (`K%32`, `N%16`, `K>=64`,
+  `N>=64`).
+- **`FLASH_ATTN_EXT`**: prefill attention and an encoder's self-attention, on the NPU by default
+  at `n_kv >= 1024`.
+- **`MUL_MAT_ID`**: MoE routed experts, on the NPU by default as [native-quant experts](#terms).
+  The backend claims a quantized [expert stack](#terms) whose per-expert GEMM repays its dispatch.
+  A stack that fits the memory budget is held resident, and the first prefill of each
+  `llama_context` converts its experts once, which [MOE.md](MOE.md) times. Any other stack streams
+  its weights on every micro-batch where its experts receive at least 32 rows, and runs whole on
+  the CPU below that.
 - **Opt-in routes**: native int8 (`ROCKET_INT8=1`), int4 (`ROCKET_INT4=1`) and bf16
-  (`ROCKET_BF16=1`). The int8 and int4 routes generate text character-identical to fp16 on the
-  prompts measured, and the bf16 route computes an exact fp32 result.
-  [Environment variables](API.md#environment-variables) has the detail.
+  (`ROCKET_BF16=1`). They fit a model in less RAM or compute an exact fp32 result. Resident int8
+  prefills at 0.98-1.10x resident fp16 on four models of 3-9 B [HW sweep 2026-11-21], and int4
+  and bf16 prefill no faster than fp16 ([TUNING.md](TUNING.md#quantization-and-prefill-speed)).
 - **Precision declarations**: the backend declines a matmul whose model declares a precision the
-  backend cannot meet, and the CPU backend computes it. llama.cpp declares an F32 activation on
-  Mistral-4's routed down-projection and an F32 result on some GLM-4 projections. A matmul
-  tagged as a Hadamard rotation, which llama.cpp builds around a quantized KV cache, also stays
-  on the CPU. [Precision declarations](API.md#precision-declarations) has the rules.
+  backend cannot meet, such as Mistral-4's F32 routed down-projection activation.
+  [API.md](API.md#precision-declarations) has the rules.
 - **Everything else** stays on the CPU: norms, rope, the conv front-end and decode.
-  `librocketnpu` can compose the offloaded matmuls into a full Whisper or transformer encoder
-  block on the NPU, at cosine 1.000000 against an fp64 reference. The backend uses that block's
-  attention sublayer.
-
-**Conditions:** RK3588, NPU ~816 MHz (the 600 MHz request), for every figure in this list.
-
-Quantization reduces RAM and lets a larger model fit, and it does not speed prefill at this
-operating point.
-[Quantization and prefill throughput](API.md#quantization-and-prefill-throughput) explains why,
-and API.md gives each route's contract and each datatype's detail.
-
-## Terms
-
-The terms this README and [API.md](API.md) use that ggml's and llama.cpp's documentation does
-not define:
-
-| Term | Definition | Source | Nearest standard term |
-|---|---|---|---|
-| CBUF | Convolution buffer. The on-chip buffer of an NPU core that holds the feature data and weights the core computes on. Matmul tiles are sized to fit it. | NVDLA | |
-| Claim | The backend's acceptance of a ggml op, made by `supports_op` returning true. ggml's scheduler can then run a claimed op on the NPU. Its opposite is decline. | Coined | `supports_op` returning true |
-| Decline | The backend's refusal of a ggml op, made by `supports_op` returning false. The CPU backend then computes the op. Its opposite is claim. | Coined | `supports_op` returning false |
-| IOVA window | The range of I/O virtual addresses (IOVA) through which the NPU reaches the buffers of one open device file. Each NPU worker of the backend opens its own device file. | Coined | IOMMU address space |
-| K-accumulation | The summing of a matmul's partial results over successive tiles of its inner dimension, `K`. `ROCKET_KACC` selects the form that sums the partials in fp16 on the NPU. | Coined | Split-K reduction |
-| Native-quant experts | The route for MoE experts that converts each quantized GGUF expert once into int8 codes, held as resident weights. Each call then quantizes only the activation (`ROCKET_MOE_NATIVE`). | Coined | |
-| Pre-flight | The check in `supports_op` that reserves the RAM and IOVA window an expert stack needs, before the backend claims its `MUL_MAT_ID` op. An expert stack is one `[K, N, n_expert]` weight tensor. | Coined | Admission control |
-| Resident weight | A weight converted to the NPU's tile layout and written to NPU buffers once, then reused by every later call. Its opposite is a streamed weight. | Coined | Prepacked weight |
-| Route | The way the backend computes one op, named by its precision and by whether its weights are resident: for example the fp16 route, the native-quant route or the RK3576 route. `ggml_backend_rocket_route_ops` counts ops per route. | Coined | Code path |
-| Streamed weight | A weight converted and written to NPU buffers on every call that uses it. Its opposite is a resident weight. | Coined | |
-| The RK3576 route | The int8 route for `MUL_MAT` on an RK3576, with int8 weights and activations (W8A8) and the result requantized per output column on the NPU. | Coined | W8A8 quantized matmul |
 
 ## Performance
 
-The backend speeds up prefill, a batched GEMM, and its prefill speedup over the 8-thread CPU
-backend grows with model size. Decode runs on the CPU, where it is bound by memory bandwidth and
-its rate follows the quantization, not the backend.
+The backend speeds up prefill, a batched GEMM. At `pp2048` it prefills a dense F16 model at
+4.2-5.8x the 8-thread CPU backend. A dense `Q4_K_M` model of 2-27 B prefills at `pp512` at 3.3-4.8x
+the 4-thread CPU backend, and at 4.7-6.9x with `ROCKET_QUANT_RESIDENT=auto`. At `pp2048`, a MoE
+model prefills at 1.7-3.8x its rate with the experts on the CPU. Decode runs on the CPU, where it
+is bound by memory bandwidth and its rate follows the quantization, not the backend.
 
-| Model | Params | NPU prefill t/s, `pp2048` | Speedup over the CPU, `pp2048` | Q4 decode t/s | Q4 GGUF size |
+| Model, F16 | Params | NPU prefill, `pp2048`, t/s | Speedup over the CPU, `pp2048` |
+|---|---:|---:|---:|
+| SmolVLM2-2.2B (multimodal) | 1.8B | 117.8 | 4.2x |
+| Llama-3.2-3B | 3.2B | 85.1 | 5.0x |
+| Ministral-3-3B | 3.4B | 75.0 | 4.7x |
+| Phi-4-mini | 3.8B | 76.1 | 5.0x |
+| Ministral-3-8B | 8.5B | 39.6 | 5.8x |
+| Qwen3.5-9B | 9.0B | 36.1 | 4.9x |
+| Gemma-4-12B | 11.9B | 24.6 | 5.2x |
+
+**Conditions:** RK3588, NPU 928 MHz (the 900 MHz request), SPLL unprogrammed, CPU governor
+`performance`, warm runs. llama.cpp b11539, the default `-b` and `-ub` [HW sweep 2026-11-01]. Each
+speedup pairs the NPU and the 8-thread CPU backend on the same GGUF.
+
+**Not characterized:** the F16 table's NPU rates with SPLL programmed. [Boot loader](#boot-loader)
+gives what that changes at `pp512`.
+
+| Model, `Q4_K_M` | Params | NPU, MHz | CPU, `pp512`, t/s | NPU, `pp512`, t/s | NPU with `auto` residency, `pp512`, t/s |
 |---|---:|---:|---:|---:|---:|
-| SmolVLM2-2.2B (multimodal) | 1.8B | 52.6 F16 | 1.9x | 14.5 | 1.0 GB |
-| Llama-3.2-3B | 3.2B | 56.0 F16 † | 2.6x † | 7.9 | 1.9 GB |
-| Ministral-3-3B | 3.4B | 48.3 F16 † | 2.4x † | 7.7 | 2.0 GB |
-| Phi-4-mini | 3.8B | 50.2 F16 † | 2.6x † | 7.0 | 2.3 GB |
-| Ministral-3-8B | 8.5B | 21.4 F16 | 3.1x | 3.8 | 4.8 GB |
-| Qwen3.5-9B | 9.0B | 24.9 F16 | 3.5x | 3.6 | 5.3 GB |
-| Gemma-4-12B | 11.9B | 20.0 F16 † | 3.2x † | 2.5 | 6.9 GB |
-| Phi-4 (14B) | 14.7B | 16.7 Q4 | 3.1x | 2.2 | 8.3 GB |
-| DeepSeek-V2-Lite (MoE+MLA) | 15.7B | 34.1 Q4 ‡ | 1.44x ‡ | 7.8 | 9.7 GB |
-| gpt-oss-20b (MoE) | 20.9B | 30.2 MXFP4 ‡ | 1.90x ‡ | 7.2 | 11.3 GB |
-| Qwen3.6-27B (hybrid) | 27.3B | 9.6 Q4 | 3.2x | 1.1 | 15.9 GB |
+| SmolVLM2-2.2B (multimodal) | 1.8B | 1028 | 48.7 | 159.5 (3.3x) | 228.2 (4.7x) |
+| Llama-3.2-3B | 3.2B | 927.5 | 25.8 | 94.1 (3.6x) | 141.6 (5.5x) |
+| Ministral-3-3B | 3.4B | 1028 | 26.0 | 91.8 (3.5x) | 134.9 (5.2x) |
+| Phi-4-mini | 3.8B | 1028 | 23.1 | 92.6 (4.0x) | 134.1 (5.8x) |
+| Ministral-3-8B | 8.5B | 1028 | 10.0 | 44.4 (4.4x) | 69.4 (6.9x) |
+| Qwen3.5-9B | 9.0B | 927.5 | 9.7 | 39.9 (4.1x) | 56.3 (5.8x) |
+| Gemma-4-12B | 11.9B | 927.5 | 6.2 | 26.4 (4.2x) | 36.0 (5.8x) |
+| Phi-4 (14B) | 14.7B | 1028 | 5.4 | 25.7 (4.8x) | 34.8 (6.5x) |
+| Qwen3.6-27B (hybrid) | 27.3B | 927.5 | 2.6 | 12.0 (4.6x) | 13.0 (5.0x) |
 
-**Conditions:** RK3588, NPU ~816 MHz (the 600 MHz request), warm runs, the same GGUF on the NPU
-and on the 8-thread CPU backend [HW sweep]. The F16 rows run at llama.cpp's default `-b` and
-`-ub`, and the unmarked F16 rows are 2026-07 sessions that measured both backends. The four
-quantized rows run at `-b 2048 -ub 2048` on llama.cpp b11242, governor pinned, against a CPU
-backend with llama.cpp's weight repack on (2026-09-29). The repack does not apply to F16
-weights.
+**Conditions:** RK3588, SPLL programmed, CPU governor `performance`, llama.cpp b11539, the default
+`-b` and `-ub`, `taskset 0xf0 -t 4`. The CPU column is [HW sweep 2026-11-29/30] and the NPU columns
+are [HW sweep 2026-11-30]. The CPU backend runs with llama.cpp's weight repack on, and the NPU
+backend with `--repack 0`.
 
-† The t/s is from a later build, llama.cpp b10558: 2026-08-29 for the 3B rows and 2026-09-02 for
-Gemma-4-12B. The speedup is from the 2026-07 sessions, which measured both backends on an earlier
-build.
+The `auto` column is `ROCKET_QUANT_RESIDENT=auto`. It holds every weight
+of the models up to 9 B resident. Of Gemma-4-12B's weights it holds 93-94%, of Phi-4's 70-71% and of
+Qwen3.6-27B's 24%. [TUNING.md](TUNING.md#quantized-weights) gives the other settings.
 
-‡ Measured on the 2026-09-29 build. Against the build before it, the current expert route
-measures 1.09-1.10x the NPU prefill on gpt-oss-20b at `pp512`. On DeepSeek-V2-Lite at `pp2048`
-it measures 1.09-1.14x [HW sweep 2026-10-09, NPU only, governor `ondemand`]. It also halves
-DeepSeek-V2-Lite's one-time expert conversion, which `llama-bench`'s timed repetitions partly
-include.
+### RAM for prefill speed
 
-**Not characterized:** the speedup over the CPU on llama.cpp b10558 for the † rows, and on the
-current expert route for the ‡ rows.
+`ROCKET_QUANT_RESIDENT` is off by default because it costs RAM. A quantized GGUF is then streamed:
+each weight is dequantized as it is used, and nothing is held beyond the file. With the setting on,
+the backend holds an fp16 copy of each weight in NPU buffers, which is 2.4-2.8x the size of a
+`Q4_K_M` file. The output is the same either way.
 
-NPU prefill's perplexity agrees with the CPU backend's on every model in the table but
-gpt-oss-20b. Wikitext perplexity is not a valid measure for that reasoning model. Its offloaded
-expert GEMMs measure a mean cosine of 0.9998 against an fp64 CPU reference instead
-[HW sweep 2026-08-27].
-[Models and precisions](API.md#models-and-precisions) gives the measured difference for each
-model where one was recorded, with its prefill, decode and interactive figures.
+| Model, `Q4_K_M` | GGUF, GiB | fp16 copy under `auto`, GiB | `pp512` speedup over streamed |
+|---|---:|---:|---:|
+| SmolVLM2-2.2B | 1.0 | 2.9 | 1.43x |
+| Llama-3.2-3B | 1.9 | 5.1 | 1.51x |
+| Ministral-3-3B | 2.0 | 5.5 | 1.47x |
+| Phi-4-mini | 2.3 | 5.9 | 1.45x |
+| Ministral-3-8B | 4.8 | 13.5 | 1.56x |
+| Qwen3.5-9B | 5.3 | 12.6 | 1.41x |
 
-The MoE rows show smaller speedups because more of a MoE model's prefill stays on the CPU: the
-router, attention and the expert gathers. The experts themselves run on the NPU by default.
+A budget in MB holds part of the copy and streams the rest. The speedup follows the RAM. On
+Llama-3.2-3B:
+
+| `ROCKET_QUANT_RESIDENT` | fp16 copy, GiB | `pp512`, t/s | Speedup |
+|---|---:|---:|---:|
+| Unset | 0 | 94.1 | 1.00x |
+| `1300` | 1.3 | 104.0 | 1.11x |
+| `2600` | 2.5 | 113.0 | 1.20x |
+| `3900` | 3.8 | 125.2 | 1.33x |
+| `auto` | 5.1 | 141.6 | 1.51x |
+
+Choose by what else runs on the board:
+
+- **A board dedicated to the model:** `auto`. It takes the RAM that is free when the model loads, and
+  leaves a reserve of 30% of the board's RAM or more.
+- **A board shared with other processes:** a budget in MB, such as `2600`. Leave RAM for the whole
+  GGUF too, because decode reads it.
+- **No RAM to spare:** leave it unset, and raise the micro-batch with `-b 2048 -ub 2048`.
+
+> [!CAUTION]
+> The copy stays allocated until the process exits. A process started later competes for what is left,
+> and `auto` does not shrink to make room for it.
+
+**Conditions:** as the `Q4_K_M` table. The Llama-3.2-3B figures are three passes [HW sweep 2026-11-30].
+A process peaks 0.6-1.0 GiB above the copy on the models of 3-9 B.
+
+| Model, MoE | GGUF | NPU, MHz | `pp2048`, experts on the CPU, t/s | `pp2048`, default, t/s | Speedup |
+|---|---|---:|---:|---:|---:|
+| gpt-oss-20b | MXFP4 | 1028 | 14.2 | 54.4 | 3.8x |
+| DeepSeek-V2-Lite (MoE+MLA) | Q4_K_M | 1028 | 25.6 | 56.6 | 2.2x |
+| Qwen3-30B-A3B | Q4_K_M | 927.5 | 17.6 | 29.5 | 1.7x |
+
+**Conditions:** as the `Q4_K_M` table, at `-b 2048 -ub 2048` [HW sweep 2026-11-29]. Every
+configuration is the NPU backend with `--repack 0`, and the first one leaves the experts on the CPU
+with `ROCKET_MOE=0`. [MOE.md](MOE.md#results) gives the other tests and the models' `-ub` settings.
+
+Decode runs on the CPU backend at `-t 4` on the four A76 cores (`taskset 0xf0`), which decodes
+faster than 8 threads ([TUNING.md](TUNING.md#cpu-threads)):
+
+| Model | GGUF | GGUF size, GiB | Decode, t/s |
+|---|---|---:|---:|
+| SmolVLM2-2.2B | Q4_K_M | 1.0 | 20.7 |
+| Llama-3.2-3B | Q4_K_M | 1.9 | 11.1 |
+| Ministral-3-3B | Q4_K_M | 2.0 | 10.5 |
+| Phi-4-mini | Q4_K_M | 2.3 | 8.8 |
+| Ministral-3-8B | Q4_K_M | 4.8 | 4.7 |
+| Qwen3.5-9B | Q4_K_M | 5.3 | 4.0 |
+| Gemma-4-12B | Q4_K_M | 6.9 | 3.1 |
+| Phi-4 (14B) | Q4_K_M | 8.3 | 2.7 |
+| DeepSeek-V2-Lite | Q4_K_M | 9.7 | 13.5 |
+| gpt-oss-20b | MXFP4 | 11.3 | 9.1 |
+| Qwen3.6-27B | Q4_K_M | 15.9 | 1.3 |
+
+**Conditions:** `tg64`, the F16 table's board and series [HW sweep 2026-11-01].
+
+NPU prefill's perplexity agrees with the CPU backend's on every dense model in the tables and on
+DeepSeek-V2-Lite. Wikitext perplexity is not a valid measure for gpt-oss-20b, a reasoning model.
+Its offloaded expert GEMMs measure a mean cosine of 0.9998 against an fp64 CPU reference instead
+[HW sweep 2026-08-27]. [MODELS.md](MODELS.md) gives each model's measured difference, and
+[MOE.md](MOE.md#streamed-stacks) the streamed experts'.
 
 ### Speech models
 
-For a speech model the backend offloads the encoder. The Whisper encoder runs 1.18x-2.14x
-faster than on the CPU backend, and the speedup grows with model size. Through transcribe.cpp,
-Granite-Speech, Voxtral, MOSS and other models gain 1.1x-1.7x on long audio. The gain is largest
-where the encoder is large or the decoder cross-attends the audio.
+For a speech model the backend offloads the encoder. The Whisper encoder runs 1.18x-2.14x as fast
+as on the CPU backend, from `tiny.en` to `large-v3`. Through transcribe.cpp, a whole long-audio
+pipeline gains 1.0x-1.9x. It gains most where the encoder is large or the decoder cross-attends
+the audio, and least on a small decoder-only model.
 
-**Conditions:** RK3588, NPU ~816 MHz (the 600 MHz request), warm runs, against the CPU backend
-on the same model.
+**Conditions:** RK3588, a boot loader that leaves SPLL unprogrammed, warm runs, against the CPU
+backend on the same model. Whisper at NPU ~816 MHz (the 600 MHz request), with the encoder's
+attention on the CPU. transcribe.cpp at `Q8_0`.
 
-### Ministral-3-8B-Instruct
+The encoder's attention also offloads by default. With it offloaded, the multilingual Whisper
+encoder runs 1.50-1.52x as fast as on the CPU backend on `tiny` and 2.90x on `small` [HW sweep
+2026-11-22]. Both figures ran on an RK1 at 927.5 MHz with SPLL programmed, each backend
+on 4 threads on the A76 cores.
 
-Ministral-3-8B-Instruct shows the three figures a user sees: NPU prefill, CPU decode, and the
-time an interactive turn takes.
+### An interactive turn
 
-#### Prefill
+On Ministral-3-8B-Instruct, the NPU shortens the wait for the first token, and the quantization
+sets the decode rate. A 2048-token prompt with a 200-token answer, as in RAG, takes:
 
-Prefill rate in t/s, CPU backend -> NPU, with the speedup:
+| Configuration | Time to first token | Decode, t/s | Total |
+|---|---:|---:|---:|
+| F16, CPU | 301 s | 1.6 | 426 s |
+| F16, NPU | 52 s | 1.6 | 177 s |
+| `Q4_K_M`, NPU | 45 s | 4.7 | 88 s |
 
-| Precision | `pp512` | `pp1024` | `pp2048` |
-|---|---|---|---|
-| F16    | 7.2 -> 27.4 (3.8x) | 7.0 -> 24.4 (3.5x) | 6.8 -> 21.4 (3.1x) |
-| Q8_0   | 6.9 -> 17.4 (2.5x) | 6.7 -> 19.3 (2.9x) | 6.4 -> 17.7 (2.8x) |
-| Q4_K_M | 6.5 -> 17.0 (2.6x) | 6.4 -> 19.1 (3.0x) | 6.0 -> 17.4 (2.9x) |
+**Conditions:** the rates of the F16 table's series, at `pp2048` and the default `-ub`
+[host-computed]. The time to first token is the prompt over the prefill rate, and the total adds
+200 tokens at the decode rate. `Q4_K_M` runs under `ROCKET_QUANT_RESIDENT=auto`.
 
-**Conditions:** RK3588, 8-core CPU, NPU ~816 MHz (the 600 MHz request), warm runs, a 2026-07-01
-session. F16 runs at the default `-b` and `-ub`, and the quantized rows at `-b 2048 -ub 2048`,
-against a CPU backend without llama.cpp's weight repack.
+On this prompt the NPU cuts the time to first token 5.8x and the turn 2.4x. A short chat turn is
+mostly decode, so the quantization sets its length: 400 tokens take 250 s at F16 and 85 s at
+`Q4_K_M`.
 
-Against a CPU backend with the repack on, Q4_K_M at `pp2048` measures 9.81 -> 19.33 t/s, 2.0x
-[HW sweep 2026-07-17, 8 threads].
-
-#### Decode
-
-Decode runs on the CPU with either backend and is bound by memory bandwidth. Its rate therefore
-follows the quantization and not the backend: F16 1.4 t/s, Q8_0 2.5 t/s and Q4_K_M 3.8 t/s.
-
-#### Interactive turns
-
-The NPU shortens the wait for the first token, and the quantization sets the decode rate:
-
-| Turn | Configuration | Time to first token | Decode t/s | Total |
-|---|---|---|---|---|
-| 2048-tok prompt -> 200 out (RAG) | F16 CPU | 299 s | 1.4 t/s | 445 s |
-| | F16 + NPU | 96 s | 1.4 t/s | 236 s |
-| | Q4_K_M + NPU | 118 s | 3.8 t/s | 170 s |
-| 128-tok prompt -> 400 out (chat) | F16 + NPU | 5 s | 1.4 t/s | 285 s |
-| | Q4_K_M + NPU | 8 s | 3.8 t/s | 112 s |
-
-**Conditions:** the board, clock and GGUFs of the prefill table above.
-
-On a long prompt the NPU cuts the time to first token ~3x and nearly halves the turn. Decode sets
-the length of a short chat turn, so the NPU barely shortens it, and quantization does.
-
-On most boards, run Ministral-3-8B as Q4_K_M with the NPU. Its 4.83 GB GGUF fits an 8 GB board,
-prefills ~2.0x faster than a repacked CPU backend at `pp2048`, and decodes 2.8x faster than F16.
-If RAM is ample, F16 gives the fastest prefill.
+Run this model as `Q4_K_M` with the NPU. Under `ROCKET_QUANT_RESIDENT=auto` it holds an fp16 copy
+of its weights, 13.5 GiB, which needs a board with that RAM free. Without it, the 4.83 GB GGUF fits
+an 8 GB board and prefills more slowly, as [TUNING.md](TUNING.md#quantized-ggufs) describes.
 
 ## Hardware support
 
 | Part | Status | Scope |
 |---|---|---|
 | RK3588 | Supported | Every route. The fully validated target. |
-| RK3576 | Supported | The RK3576 route only, with `ROCKET_INT8=1`. Attention runs on the CPU. |
+| RK3576 | Supported | [The RK3576 route](#terms) only, with `ROCKET_INT8=1`. Attention runs on the CPU. |
 | Other Rockchip NPUs | Not characterized | |
 
-### The RK3576
-
-On the RK3576 the backend uses the RK3576 route, an int8 W8A8 matmul with a per-output-column
-requant. The backend selects it from the detected part, and no environment variable selects it.
-It is the only matmul route on that part, because the RK3588 routes do not run there. The
-backend claims a `MUL_MAT` on the RK3576 route or declines it.
+On the RK3576 the backend runs an int8 W8A8 matmul with a per-output-column requant, the only
+matmul route on that part. It prefills Qwen2.5-1.5B F16 at 1.31x ggml's `Q8_0` CPU kernel, and at
+2.37x the same F16 GGUF on the CPU [HW sweep 2026-08-23, `pp2048`]. [RK3576.md](RK3576.md)
+documents the route.
 
 > [!CAUTION]
 > On the RK3576, set `ROCKET_INT8=1`. Without it the backend declines every `MUL_MAT`, and
 > nothing offloads.
-
-Attention runs on the CPU there, with nothing to set. The backend has no RK3576 attention
-route, so it declines `FLASH_ATTN_EXT`, and the CPU backend computes it with its own kernel.
-
-Build the backend for the RK3576 with `-DGGML_ROCKET_NATIVE_FP16=OFF`, because the default
-convert kernels target the RK3588's `armv8.2-a+fp16` baseline.
-
-The backend prefills Qwen2.5-1.5B F16 at 13.36 t/s on the RK3576 [HW sweep]. That rate is 1.31x
-ggml's Q8_0 kernel on the CPU, the comparison for a user who already quantizes. It is 2.37x the
-same F16 GGUF on the CPU, the comparison for a drop-in user, because the backend reads an F16
-GGUF. Its wikitext-2 perplexity is 1.011x the F16 CPU backend's, over eight chunks whose own
-error bar is +-0.59 [HW sweep].
-
-**Conditions:** Qwen2.5-1.5B, `pp2048`, `-ub` 512, four CPU threads on the A72 cores, governor
-`performance`.
-
-> [!NOTE]
-> A `pp512` figure on the RK3576 measures calibration, not the route's speed. At that length
-> every call is still a calibration pass, which sets the route's per-column output scale.
-
-[The RK3576](API.md#the-rk3576) in API.md documents the route, its thirteen `ROCKET_RK3576_*`
-environment variables, and what each is measured against.
 
 ## Requirements
 
@@ -276,88 +325,46 @@ NPU clock follows the rail voltage, so a requested rate is not the rate the NPU 
 
 Apply the `patches/rocket` clock and voltage patches, and load the module with
 `rocket_npu_clk_hz=900000000`. On the RK1's 0.80 V rail that request runs the NPU at 928 MHz.
+The rate differs between parts: a second RK1 runs the same request at 1028 MHz.
 
-The RK3588 figures in this README were measured with the 600 MHz request, which runs at ~816 MHz
-on the same rail. The 900 MHz request is 1.044x faster on matmul device time.
+The language-model figures in this README were measured at the 900 MHz request. The speech
+figures were measured at the 600 MHz request, which runs at ~816 MHz on the same rail, except the
+encoder figures at the defaults. The boot
+loader decides how much a faster clock gives. With SPLL programmed, ~70% of one core's fp16
+matmul device time scales with the NPU clock at 1028 MHz [HW sweep 2026-11-21]. With SPLL
+unprogrammed, the 900 MHz request is 1.044x the 600 MHz request on matmul device time [HW sweep
+2026-10-19].
 
 > [!CAUTION]
 > With the NPU cores pinned on (`power/control=on`), an `rmmod` at the 900 MHz request
 > hard-locks the board, and only a power cycle recovers it. Unload the module only while all
 > three cores are runtime-suspended.
 
-## Build and run
+### Boot loader
 
-### Build and test the backend
-
-```sh
-# from the workspace root (the dir holding rocket-userspace/, ggml/, ggml-rocket/)
-git clone https://github.com/ggml-org/ggml          # if not already present
-cd ggml-rocket
-cmake -S . -B build              # or: -DGGML_DIR=/path/to/ggml
-cmake --build build -j
-sudo ./build/test-rocket-matmul  # needs /dev/accel/accel0; each shape prints PASS
-```
-
-The tests below are registered with CTest. Run `ctest` from the build directory. The NPU tests
-report `Skipped` off the device, and the host-only tests run anywhere. Each NPU test also reads
-the backend's route counters, so it asserts which route computed its ops instead of inferring it
-from the output:
-
-| Test | What it covers |
-|---|---|
-| `test-rocket-matmul` | The backend against the CPU backend on real ggml graphs |
-| `test-rocket-moe` | The MoE handler, both the fp16 and the native-quant expert route, against the CPU backend under outlier-channel activations |
-| `test-rocket-int4` | The int4 route |
-| `test-rocket-bf16` | The bf16 route |
-| `test-rk3576-w8a8` | The RK3576 route against the CPU backend. `Skipped` on any other part |
-| `test-rocket-placement` | The `supports_op` and `offload_op` contract |
-| `test-rocket-fa` | `FLASH_ATTN_EXT` against a double-precision reference, including the logits fp16 cannot hold |
-| `test-rocket-internals` | Host-only: the weight cache's identity, the MoE residency ledger across two live backends, the budget parser, the FA dump's file handling, the device-route circuit breaker |
-| `test-hadamard-neon`, `test-hadamard-quant` | The Hadamard rotation construction |
-
-`test-common.h` holds the graph and comparison code the tests share.
-
-`test-rk3576-sgemm-ab` is a benchmark rather than a test. It times the RK3576's NPU GEMM against
-ggml F32, ggml Q8_0 and OpenBLAS on the CPU. It builds only with
-`-DGGML_ROCKET_RK3576_BENCH=ON`, which needs OpenBLAS.
-
-> [!CAUTION]
-> Running `test-rk3576-sgemm-ab` can take an RK3576 board down hard enough that only a physical
-> power cycle recovers it.
+On the RK3588 the NPU reads DDR through the center interconnect, whose clock comes from
+[SPLL](#terms). Only the boot loader can program SPLL. Behind a boot loader that leaves it
+unprogrammed, the NPU reads DDR at half the rate, and Linux reports nothing.
 
 > [!NOTE]
-> If `find_package(rocketnpu)` resolves to an installed `rocket-userspace` package (from
-> `cmake --install`, for example under `/usr/local`), the backend links that library, not the
-> sibling source tree. After a change in `rocket-userspace/`, reinstall it
-> (`cd ../rocket-userspace && cmake --build build && sudo cmake --install build`) before
-> rebuilding here. Or build against the source tree, whatever is installed, with
-> `-DROCKETNPU_DIR=$PWD/../rocket-userspace` from this directory.
+> `clk_summary` reports SPLL at 702 MHz whether or not the boot loader programmed it, so it
+> cannot show the halved read rate.
 
-The build options are:
+Mainline U-Boot v2026.07 and v2026.10, built for the RK1's eMMC boot, leave SPLL unprogrammed
+[HW sweep 2026-11-21]. The other mainline releases from v2026.01 to v2027.01-rc1 are expected to
+as well [expected]. Upstream commit `514663543ecf`, first released in v2027.01-rc2, programs it,
+and so does Armbian's `2026.07_armbian` U-Boot for the RK1.
 
-- `-DGGML_ROCKET_NATIVE_FP16=OFF`. By default the convert kernels are compiled for the RK3588
-  `armv8.2-a+fp16` baseline. The resulting `.so` stops with `SIGILL` on an older aarch64 core
-  that lacks FP16. Turn this OFF for a portable `.so` with scalar convert kernels.
-- `-DGGML_ROCKET_DIAGNOSTICS=ON`. Compiles in the heavy per-op recompute and trace diagnostics
-  (`ROCKET_VERIFY`, `ROCKET_CPU_FORWARD`, `ROCKET_TRACE`, `ROCKET_AB`, `ROCKET_DUMP`), which the
-  production `.so` leaves out by default. The lightweight `ROCKET_MM_PROFILE` and `ROCKET_DEBUG`
-  lines are available in either build.
-- `-DGGML_ROCKET_PORTABLE_GLIBC=ON`. Lets the `.so` load on an older glibc, down to 2.34. It
-  links in forwarders for the symbols a newer build host versions above 2.34: glibc 2.38's
-  `__isoc23_*` and glibc 2.43's `sqrtf`. It is needed only for a build host whose glibc is newer
-  than the deployment target's, and a same-host build is byte-unchanged. It takes effect in DL
-  mode only, since a static standalone build has no loader to satisfy. The `.so` also stays
-  within the libstdc++ of GCC 12, which Debian 12 provides. If it still needs a newer glibc or
-  libstdc++, the build fails and names the symbol (see
-  [Troubleshooting](#version-glibc_238-not-found-at-load)).
-- `-DGGML_ROCKET_RK3576_BENCH=ON`. Builds the RK3576 NPU-vs-CPU GEMM benchmark, which needs
-  OpenBLAS. It is off by default, and the Caution above applies.
-- `-DGGML_ROCKET_STRICT_ABI=ON`. Fails the build on a host ggml whose
-  `GGML_BACKEND_API_VERSION` this backend has not been checked against. By default that build
-  continues with a warning.
+The read rate moves only the part of a run that waits on the NPU. With SPLL programmed, an LLM
+prefill at `pp512` runs 1.01-1.11x as fast, and a Whisper encode 0.99-1.03x. A decode-sized weight
+read runs 1.98x as fast [HW sweep 2026-11-21]. The F16 and decode figures under
+[Performance](#performance) were measured with SPLL unprogrammed.
 
-To run a model, rebuild the `.so` against the host's ggml, so that it links the same
-`libggml-base.so`, and point `GGML_BACKEND_PATH` at it. Each recipe below does both.
+## Build and run
+
+To run a model, build the `.so` against the host's ggml, so that it links the same
+`libggml-base.so`, and point `GGML_BACKEND_PATH` at it. [Quick start](#quick-start) does both for
+llama.cpp, and the recipes below do them for whisper.cpp and transcribe.cpp.
 
 ### Drop into whisper.cpp
 
@@ -381,29 +388,10 @@ GGML_BACKEND_PATH=$PWD/build-dl/libggml-rocket.so \
   sudo -E ../whisper.cpp/build/bin/whisper-cli -m /path/ggml-base.en.bin -f /path/audio.wav
 ```
 
-Run it under `sudo -E`: `/dev/accel/accel0` needs privilege, and `-E` keeps `GGML_BACKEND_PATH`
-in the environment. The startup log lists a `ROCKET` device whose description names the detected
-part and driver, such as `RK3588 NPU (mainline rocket driver)` or
-`RK3576 NPU (mainline rocket driver)`. A `drm_mm "Memory manager not clean"` warning at exit
-comes from a known teardown race and is harmless.
-
-`whisper-server` loads the `.so` the same way. When a client posts fixed-length chunks with no
-request fields, as OpenWebRX+ does, the server's own settings decide the CPU cost. Three
-settings matter:
-
-- `-nt -sns`
-- An `-ac` of 50 times the chunk length plus 4 s, capped at 1500
-- The temperature fallback off, through a `temperature_inc=0` request field, because the
-  server's `-nf` flag is parsed and never applied
-
-Together they cut the CPU cost to 0.70x the defaults' on 20 s chunks, at better WER.
-[Recommended configurations](API.md#recommended-configurations) gives the settings.
-
-**Conditions:** RK3588, NPU ~816 MHz (the 600 MHz request), F16 `ggml-small` [HW sweep].
-
-> [!CAUTION]
-> An `-ac` equal to the chunk length makes the decoder loop, and a 30 s chunk without `-nt` is
-> encoded twice.
+A `drm_mm "Memory manager not clean"` warning at exit comes from a known teardown race and is
+harmless. `whisper-server` loads the `.so` the same way. For a server fed fixed-length chunks,
+[TUNING.md](TUNING.md#transcription-service) gives the three server settings that set its CPU
+cost.
 
 ### Drop into transcribe.cpp
 
@@ -411,12 +399,6 @@ transcribe.cpp, a ggml-based host for several speech-to-text model families, loa
 `libggml-rocket.so` the same way. Through it the backend reaches Granite-Speech, Voxtral, MOSS
 diarize, SenseVoice, FunASR and Parakeet. Its runner registers the NPU as an ACCEL device and
 logs `using accel backend: ROCKET`.
-
-The encoder runs on the NPU, and on long audio so does the decoder's batched prefill.
-Autoregressive decode stays on the CPU. The speedup therefore grows with encoder size and audio
-length. Encoder-heavy models gain most, such as Voxtral with its Whisper-large-v3 encoder, or
-Granite with its cross-attention decoder. Small decoder-only models are bound by decode and
-barely change.
 
 ```sh
 # transcribe.cpp shared + DL-capable, CPU backend tuned for the A76 (else the CPU baseline is slow)
@@ -435,82 +417,70 @@ Build the `.so` against transcribe.cpp's ggml
 `TRANSCRIBE_GGML_BACKEND_DL` build forces `GGML_NATIVE=OFF`, so the `-DGGML_CPU_ARM_ARCH=…` above
 is required for a CPU baseline at full speed.
 
-### Drop into llama.cpp
+### Build options
 
-llama.cpp loads the `.so` the same way. An F16 GGUF takes the fp16 route with no conversion.
+The CMake options are:
 
-A quantized GGUF (`Q8_0`, `Q4_K`, `Q6_K` and the rest) also prefills on the NPU. Its weights are
-dequantized to fp16 on the fly, with no whole-model F16 copy. The model therefore keeps its
-compact footprint.
+- `-DGGML_ROCKET_NATIVE_FP16=ON`. Compiles the backend for the RK3588's `armv8.2-a+fp16` baseline.
+  By default the `.so` runs on any AArch64 core, the RK3576's included, with the same NEON convert
+  kernels. Built ON, it stops with `SIGILL` on an ARMv8.0 core such as the RK3576's A72.
+- `-DGGML_ROCKET_DIAGNOSTICS=ON`. Compiles in the per-op recompute and trace diagnostics that
+  [API.md](API.md#diagnostics) lists, which the production `.so` leaves out.
+- `-DGGML_ROCKET_PORTABLE_GLIBC=ON`. Lets the `.so` load on an older glibc and libstdc++, as
+  [Troubleshooting](#version-glibc_238-not-found-at-load) describes.
+- `-DGGML_ROCKET_STRICT_ABI=ON`. Fails the build on a host ggml whose
+  `GGML_BACKEND_API_VERSION` this backend has not been checked against. By default that build
+  continues with a warning.
+- `-DGGML_ROCKET_RK3576_BENCH=ON`. Builds the RK3576 GEMM benchmark that
+  [Development](#development) describes, which needs OpenBLAS.
 
-A BF16 GGUF also prefills on the NPU. Its weights are converted to fp16 on every micro-batch, at
-~0.55-0.6x the prefill rate of fp16. Convert it with `llama-quantize in.gguf out.gguf f16` for
-full speed, or set `ROCKET_BF16=1` for the exact fp32-output bf16 route.
+## Development
 
-> [!CAUTION]
-> For a quantized GGUF, turn the host's weight repack off: pass `-nr` (`--no-repack`), or
-> `--repack 0` to `llama-bench`. With the repack on, the quantized weights stay on the CPU, and
-> nothing reports it.
->
-> The CPU backend repacks quantized weights into a non-host `CPU_REPACK` buffer for its own
-> SIMD kernels. ggml's scheduler offloads only an op whose weight is in a host buffer. A
-> host built with `-DGGML_CPU_REPACK=OFF` also works, but it removes the repack from CPU-only
-> runs too, where it is worth 1.3-1.7x on quantized prefill. F16 weights are never repacked.
-> Confirm the offload with `ROCKET_MM_PROFILE=1` or `ROCKET_DEBUG_GRAPH=1`.
+The standalone build links the source tree's ggml and builds the tests:
 
 ```sh
-# 1. latest llama.cpp, shared + DL-capable ggml. The weight repack stays on; pass -nr to a
-#    run of a QUANTIZED GGUF on the NPU (see the note above).
-cd <workspace>     # the dir holding ggml-rocket/
-git clone https://github.com/ggml-org/llama.cpp
-cmake -S llama.cpp -B llama.cpp/build -DGGML_BACKEND_DL=ON -DBUILD_SHARED_LIBS=ON
-cmake --build llama.cpp/build -j
-
-# 2. libggml-rocket.so against llama.cpp's BUNDLED ggml
+# from the workspace root (the dir holding rocket-userspace/, ggml/, ggml-rocket/)
+git clone https://github.com/ggml-org/ggml          # if not already present
 cd ggml-rocket
-cmake -S . -B build-dl -DGGML_ROCKET_DL=ON -DHOST_DIR=$PWD/../llama.cpp
-cmake --build build-dl -j      # if needed: -DGGML_LIB_DIR=/abs/path
-
-# 3. run with the NPU backend loaded (-ngl 0; ACCEL offload is BLAS-style, scheduler-driven)
-GGML_BACKEND_PATH=$PWD/build-dl/libggml-rocket.so \
-  sudo -E ../llama.cpp/build/bin/llama-cli \
-    -m /path/to/gemma4/gemma-4-12b-it-F16.gguf \
-    -p "Explain the RK3588 NPU in two sentences." \
-    -n 64 -c 4096 -ngl 0 -b 512
+cmake -S . -B build              # or: -DGGML_DIR=/path/to/ggml
+cmake --build build -j
+sudo ./build/test-rocket-matmul  # needs /dev/accel/accel0; each shape prints PASS
 ```
 
-K-accumulation (`ROCKET_KACC`) gives the fastest prefill and is on by default, and with it CBUF
-operand reuse (`ROCKET_REUSE`) chooses data or weight reuse per shape. Cap `-c` so that the weights and the KV cache fit in RAM.
+The tests below are registered with CTest. Run `ctest` from the build directory. The NPU tests
+report `Skipped` off the device, and the host-only tests run anywhere. Each NPU test also reads
+the route counters `ggml-rocket.h` declares, so it asserts which route computed its ops instead
+of inferring it from the output:
 
-A quantized GGUF is dequantized to fp16 on every micro-batch, and two settings reduce that cost.
-If its fp16 image fits in RAM, set `ROCKET_QUANT_RESIDENT=auto`, which makes each weight a
-resident weight, and keep the default `-ub`. On seven models of 1.8-11.9 B that measures
-1.35-1.75x the default configuration's prefill. Combined with `-b 2048 -ub 2048` it measures
-1.00-1.66x [HW sweep 2026-08].
+| Test | What it covers |
+|---|---|
+| `test-rocket-matmul` | The backend against the CPU backend on real ggml graphs |
+| `test-rocket-moe` | The MoE handler, both the fp16 and the native-quant expert route, against the CPU backend under outlier-channel activations |
+| `test-rocket-int4` | The int4 route |
+| `test-rocket-bf16` | The bf16 route |
+| `test-rk3576-w8a8` | The RK3576 route against the CPU backend. `Skipped` on any other part |
+| `test-rocket-placement` | The `supports_op` and `offload_op` contract |
+| `test-rocket-fa` | `FLASH_ATTN_EXT` against a double-precision reference, including the logits fp16 cannot hold |
+| `test-rocket-internals` | Host-only: the weight cache's identity, the MoE residency ledger across two live backends, the budget parser, the FA dump's file handling, the device-route circuit breaker, the registered sources of repacked weights |
+| `test-hadamard-neon`, `test-hadamard-quant` | The Hadamard rotation construction |
 
-**Conditions:** RK3588, NPU ~816 MHz (the 600 MHz request).
+`test-common.h` holds the graph and comparison code the tests share.
 
-If the fp16 image does not fit, run `-b 2048 -ub 2048`. The setting gives 0.91-1.53x the
-`-ub 512` default's prefill, depending on the model, and is slower on two models of eleven, so
-measure it.
+`test-rk3576-sgemm-ab` is a benchmark rather than a test. It times the RK3576's NPU GEMM against
+ggml F32, ggml `Q8_0` and OpenBLAS on the CPU. It builds only with
+`-DGGML_ROCKET_RK3576_BENCH=ON`.
 
-Gemma-4's chat template needs `--jinja`, or use `llama-completion -no-cnv` for raw prompt
-completion.
+> [!CAUTION]
+> Running `test-rk3576-sgemm-ab` can take an RK3576 board down hard enough that only a physical
+> power cycle recovers it.
 
-#### CPU thread placement
-
-Pin a prefill-heavy run to the A76 big cores, and do not pin a decode-heavy one. `taskset 0xf0`
-gives 1.05-1.13x on NPU prefill, largest on the smallest model [HW sweep, three models]. It
-applies with streamed weights too: the 12B model streams all of its weights and still gains
-1.05x. Pinning slows decode by 34% on Gemma-4-12B F16, whose decode is bound by LPDDR bandwidth
-and uses all 8 cores. Measure a mixed run.
-
-**Conditions:** RK3588, NPU ~816 MHz (the 600 MHz request), governor pinned.
-
-#### Warm-up runs
-
-The NPU clock drops at idle, so a cold run measures ~15% low. Discard the first `-r 1` run, run
-at least three times, and compare warm runs.
+> [!NOTE]
+> If `find_package(rocketnpu)` resolves to an installed `rocket-userspace` package (from
+> `cmake --install`, for example under `/usr/local`), the backend links that library, not the
+> sibling source tree. After a change in `rocket-userspace/`, reinstall it
+> (`cd ../rocket-userspace && cmake --build build && sudo cmake --install build`) before
+> rebuilding here. Or build against the source tree, whatever is installed, with
+> `-DROCKETNPU_DIR=$PWD/../rocket-userspace` from this directory.
 
 ## Troubleshooting
 
@@ -541,6 +511,14 @@ b10558 through b11539. llama.cpp moved to version 3 at b11351, and b11351 throug
 that ggml 0.25.3. Read a host's API version from its `ggml/src/ggml-backend-impl.h`, not from
 the ggml version.
 
+ggml 1.0.0, the ggml of llama.cpp v1.0.0, keeps API version 3 but removes three ops. That
+renumbers the ops after them, `MUL_MAT` from 29 to 28. A 1.0.0 host refuses a `.so` built
+against an earlier ggml, and an earlier host refuses a 1.0.0 one. Both log the op-ordinal line
+above, and the cure is to rebuild against the host. The source needs no change: it compiles
+against ggml 1.0.0 with `-DGGML_ROCKET_STRICT_ABI=ON`. Built against a llama.cpp host on ggml
+1.0.0, its `ctest` suite passes on the RK3588's NPU [HW sweep 2026-11-22, llama.cpp
+`56eea9e4`].
+
 If the device appears but runs zero matmuls, the backend was built without a working
 `offload_op`. See [Implementation notes](API.md#implementation-notes).
 
@@ -559,12 +537,36 @@ cmake -S . -B build-dl -DGGML_ROCKET_DL=ON -DGGML_ROCKET_PORTABLE_GLIBC=ON \
 cmake --build build-dl -j
 ```
 
-The option links forwarders for those glibc symbols into the `.so`, so it needs only glibc 2.34.
-It also holds the `.so` to the libstdc++ of GCC 12 (`GLIBCXX_3.4.30`), which Debian 12 provides.
-If the linked `.so` still needs a newer glibc or libstdc++, the build fails and names the symbol.
+The option links forwarders for glibc 2.38's `__isoc23_*` symbols and glibc 2.43's `sqrtf` into
+the `.so`, so it needs only glibc 2.34. It also holds the `.so` to the libstdc++ of GCC 12
+(`GLIBCXX_3.4.30`), which Debian 12 provides. If the linked `.so` still needs a newer glibc or
+libstdc++, the build fails and names the symbol. The option takes effect in DL mode only, and a
+same-host build is byte-unchanged.
 
 A Debian 12 host cannot build the backend for the board itself, because GCC 12 accepts `_Float16`
 in C++ only on x86 (the GCC 12 manual, "Floating Types"). Build on a newer host with the option.
+
+## Terms
+
+The terms these documents use that ggml's and llama.cpp's documentation does not define:
+
+| Term | Definition | Source | Nearest standard term |
+|---|---|---|---|
+| CBUF | Convolution buffer. The on-chip buffer of an NPU core that holds the feature data and weights the core computes on. Matmul tiles are sized to fit it. | NVDLA | |
+| Claim | The backend's acceptance of a ggml op, made by `supports_op` returning true. ggml's scheduler can then run a claimed op on the NPU. Its opposite is decline. | Coined | `supports_op` returning true |
+| Decline | The backend's refusal of a ggml op, made by `supports_op` returning false. The CPU backend then computes the op. Its opposite is claim. | Coined | `supports_op` returning false |
+| Expert stack | One layer's `[K, N, n_expert]` weight tensor of routed experts: its `ffn_gate_exps`, `ffn_up_exps` or `ffn_down_exps`. The backend places a stack whole: resident on the NPU, streamed to it, or on the CPU. | Coined | |
+| Ingest | The one-time conversion of a quantized expert to int8 codes in NPU buffers, done inside the first prefill of each `llama_context`. | Coined | Weight preparation |
+| IOVA window | The range of I/O virtual addresses (IOVA) through which the NPU reaches the buffers of one open device file. Each NPU worker of the backend opens its own device file. | Coined | IOMMU address space |
+| K-accumulation | The summing of a matmul's partial results over successive tiles of its inner dimension, `K`. `ROCKET_KACC` selects the form that sums the partials in fp16 on the NPU. | Coined | Split-K reduction |
+| Native-quant experts | The route for MoE experts that converts each quantized GGUF expert once into int8 codes, held as resident weights. Each call then quantizes only the activation (`ROCKET_MOE_NATIVE`). | Coined | |
+| Pre-flight | The check in `supports_op` that reserves the RAM and IOVA window a resident expert stack needs, before the backend claims its `MUL_MAT_ID` op. | Coined | Admission control |
+| Resident weight | A weight converted to the NPU's tile layout and written to NPU buffers once, then reused by every later call. Its opposite is a streamed weight. | Coined | Prepacked weight |
+| Route | The way the backend computes one op, named by its precision and by whether its weights are resident: for example the fp16 route, the native-quant route or the RK3576 route. `ggml_backend_rocket_route_ops` counts ops per route. | Coined | Code path |
+| SPLL | Not expanded. A PLL of the RK3588 that clocks the center interconnect, through which the NPU reads DDR. Only the boot loader can program it. | RK3588 TRM | |
+| Streamed weight | A weight converted and written to NPU buffers on every call that uses it. Its opposite is a resident weight. | Coined | |
+| The RK3576 route | The int8 route for `MUL_MAT` on an RK3576, with int8 weights and activations (W8A8) and the result requantized per output column on the NPU. | Coined | W8A8 quantized matmul |
+| Work per dispatch | The multiply-accumulates one expert GEMM does, `M_e · K · N`, where `M_e` is the rows routed to the expert. The backend offloads an expert stack only above a minimum. | Coined | |
 
 ## The rocket NPU stack
 
@@ -583,12 +585,11 @@ patches:
   `librocketnpu` on the vendor `rknpu` BSP kernel driver instead of mainline `rocket`.
 - **[`patches`](https://github.com/gregordinary/patches)** (`rocket/` scope): optional out-of-tree
   kernel-module patches for clock, voltage and IOMMU. They raise the NPU clock above its 200 MHz
-  boot default. The prefill figures here were measured with them, at ~816 MHz (the 600 MHz
-  request).
+  boot default.
 
 ## License and credits
 
-`ggml-rocket` is GPL-3.0-or-later (it links the GPL-3 `rocket-userspace` driver library, whose NPU
-register headers are the GPL-3 reverse-engineering by Jasbir Matharu). It builds on
+`ggml-rocket` is MIT-licensed. See [LICENSE](LICENSE). It builds on
 [ggml](https://github.com/ggml-org/ggml) (MIT) as an out-of-tree, runtime-loadable backend, modeled
 on ggml's own BLAS backend, and on the `rocket-userspace` driver for NPU access.
+[THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES) carries ggml's license notice.
