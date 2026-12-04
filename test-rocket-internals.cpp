@@ -20,6 +20,8 @@
 #include <vector>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <sys/mman.h>
+#include <fcntl.h>
 
 static int g_fails = 0;
 #define CHECK(cond, what) do {                                              \
@@ -318,6 +320,232 @@ static void test_breaker(void) {
     CHECK(rk_breaker_allow(b) && rk_breaker_allow(b), "a successful probe closes the breaker");
 }
 
+// A whole MUL_MAT_ID through the handler under ROCKET_MOE_SPLIT=1: the warm-up op and the op
+// after it. Neither puts an expert on the NPU -- the first because it is counting, the second
+// because no expert this small clears the default work floor -- so every row comes from the
+// cold pool, three workers wide, and must match the reference row for row. In a child,
+// because the knobs are read once per process.
+static int test_moe_split_child(int ne11) {
+    setenv("ROCKET_MOE_SPLIT", "1", 1);
+    setenv("ROCKET_MOE_SPLIT_THREADS", "3", 1);
+    setenv("ROCKET_MOE_SPLIT_WARMUP", "1", 1);
+    unsetenv("ROCKET_MOE_MIN_WORK");
+    ggml_cpu_init();
+    const int64_t K = 256, N = 64, E = 8, U = 2, T = 40;
+    ggml_init_params ip = { 16 * ggml_tensor_overhead() + 4 * 1024 * 1024, NULL, false };
+    ggml_context * g = ggml_init(ip);
+    ggml_tensor * as  = ggml_new_tensor_3d(g, GGML_TYPE_Q4_K, K, N, E);
+    ggml_tensor * b   = ggml_new_tensor_3d(g, GGML_TYPE_F32, K, ne11, T);
+    ggml_tensor * ids = ggml_new_tensor_2d(g, GGML_TYPE_I32, U, T);
+    ggml_set_name(as, "blk.0.ffn_up_exps.weight");
+    ggml_tensor * dst = ggml_mul_mat_id(g, as, b, ids);
+    uint32_t seed = 777;
+    auto rnd = [&] { seed = seed * 1664525u + 1013904223u; return (float)((seed >> 8) & 0xffff) / 32768.0f - 1.0f; };
+    std::vector<float> W((size_t)N * K * E);
+    for (auto & v : W) v = rnd();
+    ggml_quantize_chunk(GGML_TYPE_Q4_K, W.data(), as->data, 0, N * E, K, nullptr);
+    for (int64_t i = 0; i < ggml_nelements(b); i++) ((float *)b->data)[i] = rnd();
+    for (int64_t t = 0; t < T; t++) {            // two distinct experts a token, skewed to 0..3
+        const int32_t x0 = (int32_t)(t % 4), x1 = (int32_t)(4 + (t * 7) % 4);
+        ((int32_t *)ids->data)[t * U + 0] = x0;
+        ((int32_t *)ids->data)[t * U + 1] = x1;
+    }
+    std::vector<float> ref((size_t)N * U * T);
+    for (int64_t t = 0; t < T; t++)
+        for (int64_t u = 0; u < U; u++) {
+            const int32_t x = ((int32_t *)ids->data)[t * U + u];
+            const float * brow = (const float *)((const char *)b->data + t * b->nb[2] + (u % ne11) * b->nb[1]);
+            rocket_cpu_matmul_slice(brow, (const char *)as->data + x * as->nb[2], GGML_TYPE_Q4_K,
+                                    ref.data() + ((size_t)t * U + u) * N, 1, N, K);
+        }
+    ggml_backend_t be = ggml_backend_rocket_init();
+    auto * ctx = (ggml_backend_rocket_context *)be->context;
+    for (int pass = 0; pass < 2; pass++) {
+        for (int64_t i = 0; i < ggml_nelements(dst); i++) ((float *)dst->data)[i] = NAN;
+        const int rc = ggml_backend_rocket_mul_mat_id(ctx, dst);
+        bool all = true;
+        for (int64_t i = 0; i < ggml_nelements(dst); i++) all = all && std::isfinite(((float *)dst->data)[i]);
+        const double c = rocket_cosine_f32((const float *)dst->data, ref.data(), ref.size());
+        char what[128];
+        snprintf(what, sizeof what, "ne11=%d op %d: every dst row written by the cold pool, cos %.5f vs the reference",
+                 ne11, pass + 1, c);
+        CHECK(rc == 0 && all && c > 0.999, what);
+    }
+    const auto & st = ctx->moe_split[rocket_weight_key(as)];
+    CHECK(st.ranked && st.calls == 2 && st.rows[0] == 20 && st.n_hot == 0,
+          "the stack is counted and ranked, and no expert under the work floor went hot");
+    CHECK(ctx->moe_split_npu_experts == 0 && ctx->moe_split_cpu_experts == 16
+          && ctx->moe_split_cpu_rows == 2 * U * T && ctx->moe_n_resident == 0,
+          "nothing was ingested or dispatched to the NPU");
+    ggml_backend_free(be);
+    ggml_free(g);
+    return g_fails;
+}
+
+// ROCKET_MOE_TIER over a real file mapping: a stack mmapped from a file at an unaligned offset,
+// a 1 MB RAM tier that holds one of its eight experts, a prefill op that counts (every expert
+// read from the file), a prefill op after the ranking (one from RAM, the rest from the file),
+// and a decode op the tier must also claim. Every op must match the reference.
+static int test_moe_tier_child(void) {
+    setenv("ROCKET_MOE_TIER", "1", 1);
+    setenv("ROCKET_MOE_RAM_MB", "1", 1);
+    setenv("ROCKET_MOE_SPLIT_THREADS", "3", 1);
+    unsetenv("ROCKET_MOE_SPLIT");
+    unsetenv("ROCKET_MOE_CACHE_MB");
+    ggml_cpu_init();
+    const int64_t K = 2048, N = 512, E = 8, U = 2;
+    const size_t row = ggml_row_size(GGML_TYPE_Q4_K, K), per = row * (size_t)N;
+    std::vector<float> W((size_t)N * K * E);
+    uint32_t seed = 4242;
+    auto rnd = [&] { seed = seed * 1664525u + 1013904223u; return (float)((seed >> 8) & 0xffff) / 32768.0f - 1.0f; };
+    for (auto & v : W) v = rnd();
+    std::vector<uint8_t> Wq(per * (size_t)E);
+    ggml_quantize_chunk(GGML_TYPE_Q4_K, W.data(), Wq.data(), 0, N * E, K, nullptr);
+
+    char path[] = "/tmp/rk_moe_tier_XXXXXX";
+    const int wfd = mkstemp(path);
+    if (wfd < 0) { CHECK(false, "mkstemp"); return g_fails; }
+    const size_t HDR = 1000;                         // not page-aligned: the pread widens
+    std::vector<uint8_t> hdr(HDR, 0x5a);
+    CHECK(write(wfd, hdr.data(), HDR) == (ssize_t)HDR && write(wfd, Wq.data(), Wq.size()) == (ssize_t)Wq.size(),
+          "write the expert file");
+    close(wfd);
+    const int rfd = open(path, O_RDONLY);
+    const size_t flen = HDR + Wq.size();
+    uint8_t * map = (uint8_t *)mmap(nullptr, flen, PROT_READ, MAP_PRIVATE, rfd, 0);
+    close(rfd);
+    if (map == MAP_FAILED) { CHECK(false, "mmap"); unlink(path); return g_fails; }
+
+    std::string where;
+    off_t foff = -1;
+    CHECK(rk_file_extent(map + HDR, &where, &foff) && where == path && foff == (off_t)HDR,
+          "the mapping is traced back to its file and offset");
+    std::vector<float> anon(16);
+    CHECK(!rk_file_extent(anon.data(), &where, &foff), "anonymous memory has no file");
+
+    ggml_init_params np = { 4 * ggml_tensor_overhead(), NULL, true };
+    ggml_context * wctx = ggml_init(np);
+    ggml_tensor * as = ggml_new_tensor_3d(wctx, GGML_TYPE_Q4_K, K, N, E);
+    ggml_set_name(as, "blk.0.ffn_down_exps.weight");
+    as->data = map + HDR;
+
+    ggml_backend_t be = ggml_backend_rocket_init();
+    auto * ctx = (ggml_backend_rocket_context *)be->context;
+    const int64_t Ts[3] = { 40, 40, 1 };
+    for (int pass = 0; pass < 3; pass++) {
+        const int64_t T = Ts[pass];
+        ggml_init_params ip = { 16 * ggml_tensor_overhead() + 2 * 1024 * 1024, NULL, false };
+        ggml_context * g = ggml_init(ip);
+        ggml_tensor * b   = ggml_new_tensor_3d(g, GGML_TYPE_F32, K, 1, T);
+        ggml_tensor * ids = ggml_new_tensor_2d(g, GGML_TYPE_I32, U, T);
+        ggml_tensor * dst = ggml_mul_mat_id(g, as, b, ids);
+        for (int64_t i = 0; i < ggml_nelements(b); i++) ((float *)b->data)[i] = rnd();
+        for (int64_t t = 0; t < T; t++) {           // expert 0 the most routed
+            ((int32_t *)ids->data)[t * U + 0] = 0;
+            ((int32_t *)ids->data)[t * U + 1] = (int32_t)(1 + (t + pass) % (E - 1));
+        }
+        if (pass == 2)
+            CHECK(ggml_backend_rocket_device_supports_op_impl(nullptr, dst),
+                  "the tier claims a one-token decode op");
+        std::vector<float> ref((size_t)N * U * T);
+        for (int64_t t = 0; t < T; t++)
+            for (int64_t u = 0; u < U; u++) {
+                const int32_t x = ((int32_t *)ids->data)[t * U + u];
+                rocket_cpu_matmul_slice((const float *)((const char *)b->data + t * b->nb[2]),
+                                        Wq.data() + (size_t)x * per, GGML_TYPE_Q4_K,
+                                        ref.data() + ((size_t)t * U + u) * N, 1, N, K);
+            }
+        for (int64_t i = 0; i < ggml_nelements(dst); i++) ((float *)dst->data)[i] = NAN;
+        const long long r0 = ctx->moe_tier_reads.load(), h0 = ctx->moe_tier_ram_hits.load();
+        const int rc = ggml_backend_rocket_mul_mat_id(ctx, dst);
+        bool all = true;
+        for (int64_t i = 0; i < ggml_nelements(dst); i++) all = all && std::isfinite(((float *)dst->data)[i]);
+        const double c = rocket_cosine_f32((const float *)dst->data, ref.data(), ref.size());
+        const long long reads = ctx->moe_tier_reads.load() - r0, hits = ctx->moe_tier_ram_hits.load() - h0;
+        char what[160];
+        snprintf(what, sizeof what, "tier op %d (T=%lld): %lld from RAM, %lld read from the file, cos %.5f",
+                 pass + 1, (long long)T, hits, reads, c);
+        const bool route_ok = pass == 0 ? (hits == 0 && reads == E) : (hits == 1 && reads >= 1);
+        CHECK(rc == 0 && all && c > 0.999 && route_ok, what);
+        ggml_free(g);
+    }
+    const auto & st = ctx->moe_split[rocket_weight_key(as)];
+    CHECK(st.fd >= 0 && st.n_ram_hot == 1 && st.ram_hot[0] && st.n_hot == 0,
+          "the most-routed expert is the RAM tier, and nothing is NPU-resident without ROCKET_MOE_CACHE_MB");
+    CHECK(ctx->moe_tier_read_bytes.load() == ctx->moe_tier_reads.load() * (long long)per,
+          "each disk read is exactly one expert's payload");
+    ggml_backend_free(be);
+    munmap(map, flen);
+    ggml_free(wctx);
+    unlink(path);
+    return g_fails;
+}
+
+// ---------------------------------------------------------------------------
+// ROCKET_MOE_SPLIT: the hot-set ranking, the budget quota, the CPU side's numerics against the
+// fp64 reference, and a whole warm-up op through the handler -- which runs every expert on
+// the CPU pool, so it needs no NPU.
+static void test_moe_split(void) {
+    printf("-- MoE split-expert route\n");
+    CHECK(rk_moe_split_quota(0.5, 128) == 64, "half the budget's share makes half the experts eligible");
+    CHECK(rk_moe_split_quota(1.7, 128) == 128, "a budget over the demand caps at every expert");
+    CHECK(rk_moe_split_quota(0.0, 128) == 0 && rk_moe_split_quota(0.004, 128) == 0,
+          "no budget, no hot experts (floor, so quotas sum under the budget)");
+
+    // 6 experts of [K=64, N=64] (4096 MACs a row), counted over 2 ops, floor 2.5 rows a op.
+    const std::vector<uint64_t> rows = { 10, 0, 40, 4, 40, 7 };
+    long n_hot = -1;
+    std::vector<uint8_t> hot = rk_moe_split_rank(rows, 2, 64, 64, 3, (int64_t)(2.5 * 4096), &n_hot);
+    CHECK(n_hot == 3 && hot[2] && hot[4] && hot[0] && !hot[5] && !hot[3] && !hot[1],
+          "the quota goes to the most-routed experts, ties in index order");
+    hot = rk_moe_split_rank(rows, 2, 64, 64, 6, (int64_t)(2.5 * 4096), &n_hot);
+    CHECK(n_hot == 4 && !hot[3] && !hot[1],
+          "an expert whose mean rows miss the work floor is never hot, whatever the quota");
+
+    // The CPU side against the fp64 dequant reference, on the types the target MoEs ship in.
+    const int64_t K = 512, N = 96, M = 7;
+    std::vector<float> W((size_t)N * K), A((size_t)M * K), C((size_t)M * N), R((size_t)M * N);
+    uint32_t seed = 12345;
+    auto rnd = [&] { seed = seed * 1664525u + 1013904223u; return (float)((seed >> 8) & 0xffff) / 32768.0f - 1.0f; };
+    for (auto & v : W) v = rnd();
+    for (auto & v : A) v = rnd();
+    ggml_cpu_init();
+    const ggml_type types[] = { GGML_TYPE_Q4_K, GGML_TYPE_Q8_0, GGML_TYPE_Q6_K, GGML_TYPE_Q4_0 };
+    for (ggml_type t : types) {
+        const size_t row = ggml_row_size(t, K);
+        std::vector<uint8_t> Wq(row * (size_t)N), q;
+        ggml_quantize_chunk(t, W.data(), Wq.data(), 0, N, K, nullptr);
+        const bool ok = rk_moe_cpu_type_ok(t)
+                    && rk_moe_cpu_expert(Wq.data(), row, t, K, N, A.data(), M, C.data(), q);
+        rocket_cpu_matmul_slice(A.data(), Wq.data(), t, R.data(), M, N, K);
+        const double c = rocket_cosine_f32(C.data(), R.data(), C.size());
+        char what[96];
+        snprintf(what, sizeof what, "%s: the CPU side matches the fp64 reference (cos %.5f)",
+                 ggml_type_name(t), c);
+        CHECK(ok && c > 0.999, what);
+    }
+    for (int ne11 = 1; ne11 <= 2; ne11++) {
+        fflush(stdout);
+        const pid_t pid = fork();
+        if (pid == 0) { const int f = test_moe_split_child(ne11); fflush(stdout); _exit(f ? 1 : 0); }
+        int status = 0;
+        waitpid(pid, &status, 0);
+        if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+            printf("  [FAIL] the split-route handler child (ne11=%d) failed\n", ne11);
+            g_fails++;
+        }
+    }
+    fflush(stdout);
+    const pid_t pid = fork();
+    if (pid == 0) { const int f = test_moe_tier_child(); fflush(stdout); _exit(f ? 1 : 0); }
+    int status = 0;
+    waitpid(pid, &status, 0);
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        printf("  [FAIL] the NVMe-tier child failed\n");
+        g_fails++;
+    }
+}
+
 int main(void) {
     test_fadump();
     test_parser();
@@ -326,6 +554,7 @@ int main(void) {
     test_init_budget();
     test_h60();
     test_breaker();
+    test_moe_split();
     printf("%s\n", g_fails ? "FAIL" : "PASS");
     return g_fails ? 1 : 0;
 }
