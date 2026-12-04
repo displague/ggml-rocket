@@ -793,6 +793,42 @@ NPU loop waited on the pool. This route is unmeasured on hardware [expected]; th
 `test-rocket-internals` checks the ranking, the quota and the CPU side's numerics. It is expected to
 need `-ub 2048` on the 128-expert models, where the hottest experts first clear the work floor.
 
+### NVMe expert tier (`ROCKET_MOE_TIER`)
+
+`ROCKET_MOE_TIER=1` lets an MoE model larger than RAM run, by paging cold experts from the GGUF on
+NVMe. It is PolyStrata's `--ram-experts-mib` tier ported to one memory pool. On the RK3588 the NPU
+and CPU share the same LPDDR4x, so there is no faster tier to promote experts into. What the tier
+buys is model size, not decode speed: decode stays bound by DDR bandwidth, plus whatever the disk
+adds for experts that miss the RAM tier.
+
+- It implies `ROCKET_MOE_SPLIT`, and it also claims decode ops (one token and up), so every expert
+  op of a tier model runs here rather than through the mapping.
+- After the warm-up ops, the most-routed experts of each stack are locked in place in the model's
+  mapping with `mlock`, up to the stack's share of `ROCKET_MOE_RAM_MB` (default MemAvailable less
+  6 GiB). The budget is spread over every stack by its source bytes, so each layer keeps the same
+  fraction.
+- Every other expert is read from the GGUF with `pread` into a worker buffer, with `O_DIRECT` where
+  the filesystem allows it, and computed on the CPU pool. A cold expert never faults pages through
+  the mapping, so it cannot evict the RAM tier. A failed read falls back to the mapping.
+- Warm-up ops read every expert from the file.
+- NPU residency is off under the tier, because a resident int8 copy would take RAM from the tier.
+  Set `ROCKET_MOE_CACHE_MB` explicitly to let prefill put the hottest experts on the NPU as well.
+
+Run it with the model memory-mapped and without repacking (no `--no-mmap`, no CPU repack buffer
+type), since the tier finds the file through the mapping. Raise `ulimit -l` to at least the RAM
+budget. If `mlock` is refused, the tier falls back to `MADV_WILLNEED`, logs a warning, and the kernel
+may evict those experts.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `ROCKET_MOE_TIER` | off | `1` turns the NVMe tier on (and the split route with it). |
+| `ROCKET_MOE_RAM_MB` | MemAvailable - 6 GiB | Bytes of experts locked in RAM, over all stacks. |
+
+The teardown prints a `[moe-tier]` line with the bytes locked, the expert reads served from RAM and
+from disk, and the read rate per worker. This route is unmeasured on hardware [expected]; the host
+gate in `test-rocket-internals` checks the file lookup, the reads, the RAM-tier choice, the decode
+claim and the numerics against the mapping.
+
 ### Size minimums
 
 Residency alone does not make the offload faster. The rows an expert receives are
