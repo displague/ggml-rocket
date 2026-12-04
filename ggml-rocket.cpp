@@ -27,6 +27,7 @@
 #include "ggml-common.h"
 
 #include <vector>
+#include <algorithm>   // std::stable_sort (the split route's expert ranking)
 #include <string>
 #include <memory>
 #include <cstring>
@@ -671,6 +672,23 @@ struct ggml_backend_rocket_context {
     // allocation.
     std::vector<int8_t> moe_ingest_codes;  // [N*K] int8 codes for the expert being ingested
     std::vector<float>  moe_ingest_scales; // [N*nG] its per-(channel, K-group) scales
+    // ROCKET_MOE_SPLIT (the PolyStrata split-expert route, see rocket_moe_split_on): per stack,
+    // the rows the router has sent each expert, how many ops have been counted, and the hot
+    // set ranked from those counts once the warm-up is over. Keyed like moe_claims.
+    struct moe_split_stack {
+        std::vector<uint64_t> rows;       // [n_expert] rows routed to each expert so far
+        std::vector<uint8_t>  hot;        // [n_expert] 1 = may go resident on the NPU
+        int  calls  = 0;                  // ops counted
+        bool ranked = false;
+        long n_hot  = 0;
+    };
+    std::unordered_map<std::string, moe_split_stack> moe_split;
+    // What the split route did, for the teardown line: (op, expert) dispatches and rows on
+    // each side, and the wall each side spent. cpu_ms is the cold pool's wall per op, which
+    // runs UNDER the NPU loop's wall; overlap_ms is how much of it the NPU loop hid.
+    long   moe_split_npu_experts = 0, moe_split_cpu_experts = 0;
+    long   moe_split_npu_rows    = 0, moe_split_cpu_rows    = 0;
+    double moe_split_npu_ms      = 0, moe_split_cpu_ms      = 0, moe_split_tail_ms = 0;
 };
 
 // ===========================================================================
@@ -990,6 +1008,165 @@ static int rocket_moe_min_work_mmac(void) {
     }();
     return w;
 }
+
+// ---------------------------------------------------------------------------
+// ROCKET_MOE_SPLIT=1: the split-expert route, after PolyStrata's tiered MoE engine
+// (github.com/simplexai-labs/PolyStrata, engine/src/poly). Opt-in; unset, nothing below runs
+// and placement is exactly the default's.
+//
+// The default places a MoE stack WHOLE or not at all (rk_moe_preflight_admit), and gates it on
+// the MEAN expert's work per dispatch. Two models we care about fall through both: Qwen3-30B-A3B
+// and Gemma 4 26B-A4B route 8 of 128 small experts, so the mean expert is under the
+// ROCKET_MOE_MIN_WORK floor at any ubatch we run, and their int8 stacks do not all fit the
+// residency budget anyway. Both then run entirely on the CPU.
+//
+// PolyStrata's answer on a GPU box is to keep the experts the router USES MOST resident on the
+// accelerator and to compute every other expert on the CPU AT THE SAME TIME, never streaming a
+// cold expert's weights to the accelerator. On the RK3588 there is no VRAM tier -- the NPU reads
+// the same LPDDR4x -- but the shape of the problem is the same one: the NPU only pays on an
+// expert whose dispatch carries enough rows, and residency is a budget. So here:
+//
+//  - Each stack's experts are COUNTED for the first ROCKET_MOE_SPLIT_WARMUP ops (default 1),
+//    all on the CPU, then RANKED by rows received. The top quota go to the hot set, where
+//    quota = floor(frac * n_expert) and frac = budget / (every split stack's full int8 charge),
+//    so the budget is spread evenly over the layers instead of going to whichever layer
+//    happened to ingest first. An expert whose mean per-op work would not clear
+//    ROCKET_MOE_MIN_WORK is never hot: ingesting it would buy nothing.
+//  - Per op, a hot expert whose rows THIS op clear the work floor runs on the NPU's resident
+//    int8 route. Every other expert -- cold, or hot but given too few rows this time -- runs on
+//    a small CPU pool with ggml-cpu's own quantized dot product, CONCURRENTLY with the NPU loop.
+//    Nothing streams a dequantized weight (route 2), which is the cliff the default exists to
+//    avoid.
+//  - Prefill only: decode is gated off by ROCKET_MOE_MIN_TOKENS exactly as before.
+//
+// What it does not do: evict (admission only, like the rest of this file), or tier experts to
+// NVMe. On a 32 GB board the only models that need a disk tier are ones decode cannot run at a
+// usable rate anyway.
+static bool rocket_moe_split_on(void) {
+    static const bool v = rocket_knob_on("ROCKET_MOE_SPLIT", false);
+    return v;
+}
+// Ops counted per stack before it is ranked. More is a better estimate of which experts are
+// hot, and each counted op runs wholly on the CPU.
+static int rocket_moe_split_warmup(void) {
+    static const int v = [] { const int x = rocket_knob_int("ROCKET_MOE_SPLIT_WARMUP", 1); return x < 1 ? 1 : x; }();
+    return v;
+}
+// The cold pool's size. It shares the A76 cluster with the NPU driver's own workers, so it
+// defaults to one fewer than the big cores; the right number is a measurement.
+static int rocket_moe_split_threads(void) {
+    static const int v = [] {
+        const int x = rocket_knob_int("ROCKET_MOE_SPLIT_THREADS", 0);
+        if (x > 0) return x;
+        const int nb = rocket_num_big_cores();
+        return nb > 1 ? nb - 1 : 1;
+    }();
+    return v;
+}
+// supports_op cannot see the routing, so it claims a split op when the HOTTEST experts could
+// clear the floors, taking them to carry this many times the mean row count. 3 is a guess
+// from top-8-of-128 routing histograms; a wrong guess costs speed, not correctness.
+static int rocket_moe_split_hot_factor(void) {
+    static const int v = [] { const int x = rocket_knob_int("ROCKET_MOE_SPLIT_HOT", 3); return x < 1 ? 1 : x; }();
+    return v;
+}
+
+// Can ggml-cpu compute this weight type row by row for the cold side? Needs a dot product and
+// a way to put the activation in its partner type.
+static bool rk_moe_cpu_type_ok(ggml_type wt) {
+    const struct ggml_type_traits_cpu * tr = ggml_get_type_traits_cpu(wt);
+    if (!tr || !tr->vec_dot) return false;
+    if (tr->vec_dot_type == GGML_TYPE_F32) return true;
+    const struct ggml_type_traits_cpu * ta = ggml_get_type_traits_cpu(tr->vec_dot_type);
+    return ta && ta->from_float;
+}
+
+// One expert on the CPU: C[M_e,N] = A[M_e,K] x W[N,K]^T, W in its GGUF type with rows w_row
+// bytes apart. The activation rows are put in the weight type's partner type once, then every
+// output is one vec_dot -- the same kernels, and so the same numerics, as ggml-cpu's own
+// MUL_MAT_ID. `q` is caller-owned scratch so a pool worker can reuse it across experts.
+static bool rk_moe_cpu_expert(const void * W, size_t w_row, ggml_type wt, int64_t K, int64_t N,
+                              const float * A, int64_t M_e, float * C, std::vector<uint8_t> & q) {
+    const struct ggml_type_traits_cpu * tr = ggml_get_type_traits_cpu(wt);
+    if (!tr || !tr->vec_dot) return false;
+    const ggml_type vt = tr->vec_dot_type;
+    const char * ap;
+    size_t a_row;
+    if (vt == GGML_TYPE_F32) {
+        ap = (const char *)A;
+        a_row = (size_t)K * sizeof(float);
+    } else {
+        const struct ggml_type_traits_cpu * ta = ggml_get_type_traits_cpu(vt);
+        if (!ta || !ta->from_float) return false;
+        a_row = ggml_row_size(vt, K);
+        q.resize(a_row * (size_t)M_e);
+        for (int64_t r = 0; r < M_e; r++)
+            ta->from_float(A + (size_t)r * K, q.data() + (size_t)r * a_row, K);
+        ap = (const char *)q.data();
+    }
+    // Weight row outer, so one [K] weight row stays in L1/L2 while every activation row is
+    // dotted against it; the activations of a small expert ([M_e, K] at ~1.1 bytes) fit L2.
+    for (int64_t n = 0; n < N; n++) {
+        const char * wr = (const char *)W + (size_t)n * w_row;
+        for (int64_t r = 0; r < M_e; r++)
+            tr->vec_dot((int)K, C + (size_t)r * N + n, 0, wr, 0, ap + (size_t)r * a_row, 0, 1);
+    }
+    return true;
+}
+
+// How many of a stack's n_expert experts may go hot, given the fraction of every split stack's
+// full int8 charge that the budget covers. Floor, so the quotas sum under the budget; the
+// running charge in rocket_moe_expert_resident is still the backstop.
+static int64_t rk_moe_split_quota(double frac, int64_t n_expert) {
+    if (!(frac > 0.0) || n_expert <= 0) return 0;
+    if (frac >= 1.0) return n_expert;
+    return (int64_t)std::floor(frac * (double)n_expert);
+}
+
+// Rank one stack: the `quota` experts with the most rows, among those whose MEAN rows per
+// counted op would carry at least min_work MACs through one [K,N] dispatch. Ties go to the
+// lower index, so the ranking is deterministic. Returns the hot mask; *n_hot its population.
+static std::vector<uint8_t> rk_moe_split_rank(const std::vector<uint64_t> & rows, int calls,
+                                              int64_t K, int64_t N, int64_t quota,
+                                              int64_t min_work, long * n_hot) {
+    const size_t n = rows.size();
+    std::vector<uint8_t> hot(n, 0);
+    std::vector<int32_t> idx;
+    idx.reserve(n);
+    for (size_t e = 0; e < n; e++) {
+        const double mean_rows = calls > 0 ? (double)rows[e] / (double)calls : 0.0;
+        if (rows[e] > 0 && mean_rows * (double)K * (double)N >= (double)min_work)
+            idx.push_back((int32_t)e);
+    }
+    std::stable_sort(idx.begin(), idx.end(),
+                     [&](int32_t a, int32_t b) { return rows[a] > rows[b]; });
+    long h = 0;
+    for (size_t i = 0; i < idx.size() && (int64_t)i < quota; i++) { hot[idx[i]] = 1; h++; }
+    if (n_hot) *n_hot = h;
+    return hot;
+}
+
+// Every split stack's full int8 charge (codes + group scales + GGUF source), registered by
+// supports_op as it claims each op, so a stack ranked later sees the whole model's demand.
+// Process-wide because the scheduler walks supports_op for every op before the first compute.
+static std::mutex g_moe_split_mu;
+static std::unordered_map<std::string, size_t> g_moe_split_charge;
+static void rk_moe_split_register(const std::string & key, size_t charge) {
+    if (key.empty()) return;
+    std::lock_guard<std::mutex> lk(g_moe_split_mu);
+    g_moe_split_charge[key] = charge;
+}
+static size_t rk_moe_split_total_charge(void) {
+    std::lock_guard<std::mutex> lk(g_moe_split_mu);
+    size_t t = 0;
+    for (const auto & kv : g_moe_split_charge) t += kv.second;
+    return t;
+}
+
+// The cold pool: process-wide, sized once, its own workers so the NPU loop on the calling
+// thread is not one of them. A rocket_dequant_pool, which pins its workers to the A76s.
+class rocket_dequant_pool;
+static rocket_dequant_pool & rocket_get_split_pool(void);
 
 // ROCKET_QUANT_RESIDENT=1: hold a quantized GGUF weight's DEQUANTIZED fp16 form
 // RESIDENT in NPU BOs (dequant once, then the F16 prepacked path) instead of
@@ -3635,6 +3812,14 @@ static rocket_dequant_pool & rocket_get_dequant_pool(void) {
     return *pool;
 }
 
+// The split route's cold pool (see rocket_moe_split_on). Separate from the dequant pool on
+// purpose: run() blocks its caller and is serialized, and the split route needs the cold
+// experts running while the calling thread drives the NPU. Leaked at exit like its sibling.
+static rocket_dequant_pool & rocket_get_split_pool(void) {
+    static rocket_dequant_pool * pool = new rocket_dequant_pool(rocket_moe_split_threads());
+    return *pool;
+}
+
 // Convert a static weight tensor's row-major [N,K] payload (any ggml type other than
 // F16, which the caller takes zero-copy) into a row-major fp16 B buffer the NPU packer
 // consumes. This is the streaming dequant path: a quantized GGUF (Q8_0 / Q4_K / Q6_K / ...) is
@@ -5001,7 +5186,7 @@ static void ggml_backend_rocket_free(ggml_backend_t backend) {
         // them. So this
         // warns over a range that includes configurations which are still a win -- the right
         // direction for a warning whose subject is a silent 0.97x.
-        if (res_pct < 80.0)
+        if (res_pct < 80.0 && !rocket_moe_split_on())
             ROCKET_LOGW("[moe-int8] only %.0f%% resident -- a streamed expert's dequant does not "
                         "shrink with the row count, so a poorly-resident run can read BELOW "
                         "leaving the experts on the CPU at short prefill (measured 0.97x at "
@@ -5025,6 +5210,21 @@ static void ggml_backend_rocket_free(ggml_backend_t backend) {
                         ctx->moe_n_resident
                             ? (ctx->moe_ingest_ms + ctx->moe_pack_ms) / (double)ctx->moe_n_resident
                             : 0.0);
+    }
+    // ROCKET_MOE_SPLIT's outcome: under it, an expert counted as "streamed" above ran on the CPU
+    // pool, not on the fp16 route. What matters is how much of the work the NPU took and
+    // whether the CPU side hid under it -- tail is the wall the NPU loop spent WAITING for the
+    // pool, so a tail near zero means the cold experts were free.
+    if (ctx->moe_split_npu_experts || ctx->moe_split_cpu_experts) {
+        const long rows = ctx->moe_split_npu_rows + ctx->moe_split_cpu_rows;
+        ROCKET_LOGI("[moe-split] %ld expert dispatches on the NPU (%ld rows, %.0f%% of rows), "
+                    "%ld on the CPU pool (%ld rows); NPU-loop wall %.1fs, pool wall %.1fs, "
+                    "waited on the pool %.1fs\n",
+                    ctx->moe_split_npu_experts, ctx->moe_split_npu_rows,
+                    rows ? 100.0 * (double)ctx->moe_split_npu_rows / (double)rows : 0.0,
+                    ctx->moe_split_cpu_experts, ctx->moe_split_cpu_rows,
+                    ctx->moe_split_npu_ms / 1000.0, ctx->moe_split_cpu_ms / 1000.0,
+                    ctx->moe_split_tail_ms / 1000.0);
     }
     // The resident/streamed split of the fp16 residency route (ROCKET_F16_RESIDENT and its
     // quantized sibling ROCKET_QUANT_RESIDENT), on the same teardown path and at the same level
@@ -6565,11 +6765,107 @@ static int ggml_backend_rocket_mul_mat_id(ggml_backend_rocket_context * ctx, ggm
     // and the experts below all share it.
     const std::string moe_base = group > 0 ? rocket_weight_key(as) : std::string();
 
+    // --- ROCKET_MOE_SPLIT: hot experts on the NPU below, cold ones on the CPU pool, at once ---
+    // See rocket_moe_split_on. Decided per (op, expert) from this op's rows; nothing here
+    // changes an expert's arithmetic route except to keep it OFF the fp16 streaming route.
+    const bool split = group > 0 && !moe_base.empty() && rocket_moe_split_on()
+                    && rk_moe_cpu_type_ok(wt);
+    std::vector<uint8_t> on_npu;                 // [n_expert] 1 = this op's NPU side
+    std::vector<int32_t> cold, late;             // the CPU side; late = refused on the NPU side
+    std::atomic<size_t>  cold_next{0};
+    const std::vector<int32_t> * cold_list = &cold;
+    double cold_ms = 0.0;
+    std::thread cold_driver;
+    // One pool worker: take the next cold expert, gather its rows, compute it with ggml-cpu's
+    // kernels, scatter. Rows of different experts are disjoint dst slots, so the workers and
+    // the NPU loop never write the same bytes. Scratch is per worker thread and grow-only.
+    const std::function<void(int)> cold_job = [&](int) {
+        static thread_local std::vector<float>   A, C;
+        static thread_local std::vector<uint8_t> q;
+        for (;;) {
+            const size_t i = cold_next.fetch_add(1, std::memory_order_relaxed);
+            if (i >= cold_list->size()) break;
+            const int64_t e   = (*cold_list)[i];
+            const int64_t r0  = off[e];
+            const int64_t M_e = off[e + 1] - r0;
+            A.resize((size_t)M_e * K);
+            for (int64_t r = 0; r < M_e; r++) {
+                const int64_t i11 = slot[r0 + r] % ne11;
+                const int64_t i12 = tok[r0 + r];
+                memcpy(A.data() + (size_t)r * K,
+                       (const char *)b->data + i12 * nb_b_tok + i11 * nb_b_slot,
+                       (size_t)K * sizeof(float));
+            }
+            C.resize((size_t)M_e * N);
+            const char * W_e = (const char *)as->data + e * as->nb[2];
+            if (!rk_moe_cpu_expert(W_e, as->nb[1], wt, K, N, A.data(), M_e, C.data(), q))
+                rocket_cpu_matmul_slice(A.data(), (const void *)W_e, wt, C.data(), M_e, N, K);
+            scatter_f32(C.data(), r0, M_e);
+        }
+    };
+    // Joined on every way out, and declared after everything the cold workers read, so it
+    // runs before any of it is destroyed.
+    rocketraii::scope_guard cold_join([&] { if (cold_driver.joinable()) cold_driver.join(); });
+    const double t_split0 = split ? rocket_now_ms() : 0.0;
+    if (split) {
+        auto & st = ctx->moe_split[moe_base];
+        if (st.rows.size() != (size_t)n_expert) {
+            st = ggml_backend_rocket_context::moe_split_stack();
+            st.rows.assign((size_t)n_expert, 0);
+        }
+        for (int64_t e = 0; e < n_expert; e++) st.rows[e] += (uint64_t)(off[e + 1] - off[e]);
+        st.calls++;
+        const int64_t min_work = (int64_t)rocket_moe_min_work_mmac() * 1000000;
+        // A warm-up op runs wholly on the CPU, the one that completes the count included; the
+        // ranking it produces places the NEXT op.
+        const bool was_ranked = st.ranked;
+        if (!st.ranked && st.calls >= rocket_moe_split_warmup()) {
+            // frac: how much of every split stack's full charge the budget covers. A stack
+            // supports_op never registered (a host that bypasses it) is charged alone.
+            const size_t per_expert = (size_t)N * K + (size_t)N * nG * sizeof(float) + (size_t)as->nb[2];
+            size_t total = rk_moe_split_total_charge();
+            if (total == 0) total = per_expert * (size_t)n_expert;
+            const double frac = ctx->moe_cache_budget
+                ? (double)ctx->moe_cache_budget / (double)total : 1.0;
+            const int64_t quota = rk_moe_split_quota(frac, n_expert);
+            st.hot    = rk_moe_split_rank(st.rows, st.calls, K, N, quota, min_work, &st.n_hot);
+            st.ranked = true;
+            long n_ranked = 0;
+            for (const auto & kv : ctx->moe_split) n_ranked += kv.second.ranked ? 1 : 0;
+            if (n_ranked == 1 || rocket_debug_on())
+                ROCKET_LOGI("[moe-split] ranked %s after %d op(s): %ld of %lld experts hot "
+                            "(quota %lld = %.0f%% of the budget's share; the rest stay on the "
+                            "CPU, %d threads)\n",
+                            moe_base.c_str(), st.calls, st.n_hot, (long long)n_expert,
+                            (long long)quota, 100.0 * (frac < 1.0 ? frac : 1.0),
+                            rocket_moe_split_threads());
+        }
+        on_npu.assign((size_t)n_expert, 0);
+        for (int64_t e = 0; e < n_expert; e++) {
+            const int64_t M_e = off[e + 1] - off[e];
+            if (M_e == 0) continue;
+            if (was_ranked && st.hot[e] && M_e * K * N >= min_work) on_npu[e] = 1;
+            else cold.push_back((int32_t)e);
+        }
+        // Biggest first, so the pool's last expert is a small one and the workers finish
+        // together.
+        std::stable_sort(cold.begin(), cold.end(), [&](int32_t x, int32_t y) {
+            return off[x + 1] - off[x] > off[y + 1] - off[y];
+        });
+        if (!cold.empty())
+            cold_driver = std::thread([&] {
+                const double t = rocket_now_ms();
+                rocket_get_split_pool().run(cold_job);
+                cold_ms = rocket_now_ms() - t;
+            });
+    }
+
     // --- per-expert GEMM ---
     for (int64_t e = 0; e < n_expert; e++) {
         const int64_t r0 = off[e], r1 = off[e + 1];
         const int64_t M_e = r1 - r0;
         if (M_e == 0) continue;   // this expert got no tokens this micro-batch
+        if (split && !on_npu[e]) continue;   // the cold pool has it
 
         const char * W_src = (const char *)as->data + e * as->nb[2];   // expert weight [N,K]
 
@@ -6649,6 +6945,7 @@ static int ggml_backend_rocket_mul_mat_id(ggml_backend_rocket_context * ctx, ggm
                     const double t_sc = prof ? rocket_now_ms() : 0.0;
                     scatter_f32(ctx->moe_Cgw.data(), r0, M_e);   // first M_e rows; pad discarded
                     if (prof) g_moeprof.scatter += rocket_now_ms() - t_sc;
+                    if (split) { ctx->moe_split_npu_experts++; ctx->moe_split_npu_rows += M_e; }
                     continue;
                 }
                 // A driver decline here (a re-pack request, or an exhausted scratch table)
@@ -6666,6 +6963,11 @@ static int ggml_backend_rocket_mul_mat_id(ggml_backend_rocket_context * ctx, ggm
             // name). It streams on the fp16 route below -- correct, just at the streaming
             // cost. rocket_moe_expert_resident has already recorded and logged the split.
         }
+
+        // Under ROCKET_MOE_SPLIT an expert the NPU side could not take (over budget, IOVA full,
+        // a declined job) goes to the CPU pool after the cold list, never to the fp16 route:
+        // streaming the dequantized weight is the cliff the split exists to stay off.
+        if (split) { late.push_back((int32_t)e); continue; }
 
         // ---- route 2: fp16 (dequant per micro-batch) ----
         // One timer for the whole route, charged on every way out of it (the two CPU
@@ -6724,6 +7026,23 @@ static int ggml_backend_rocket_mul_mat_id(ggml_backend_rocket_context * ctx, ggm
             continue;
         }
         scatter_fp16(ctx->moe_C16.data(), r0, M_e);
+    }
+    if (split) {
+        const double t_npu_done = rocket_now_ms();
+        if (cold_driver.joinable()) cold_driver.join();
+        if (!late.empty()) {   // refused on the NPU side: the pool again, this thread waiting
+            cold_list = &late;
+            cold_next.store(0, std::memory_order_relaxed);
+            const double t = rocket_now_ms();
+            rocket_get_split_pool().run(cold_job);
+            cold_ms += rocket_now_ms() - t;
+        }
+        ctx->moe_split_npu_ms  += t_npu_done - t_split0;
+        ctx->moe_split_cpu_ms  += cold_ms;
+        ctx->moe_split_tail_ms += rocket_now_ms() - t_npu_done;
+        ctx->moe_split_cpu_experts += (long)(cold.size() + late.size());
+        for (int32_t e : cold) ctx->moe_split_cpu_rows += off[e + 1] - off[e];
+        for (int32_t e : late) ctx->moe_split_cpu_rows += off[e + 1] - off[e];
     }
     ctx->route_ops["moe"]++;   // an expert that fell back counts in n_cpu_fallbacks instead
     return 0;
@@ -7316,9 +7635,34 @@ static bool ggml_backend_rocket_device_supports_op_impl(ggml_backend_dev_t dev, 
             // claimed it. The same reasoning as the FLASH_ATTN_EXT gate below. ROCKET_MOE=1
             // claims what the handler can compute, and on this part it computes none of it.
             if (rocket_rk3576_selected()) return false;
+            // ROCKET_MOE_SPLIT: one place decides whether the split route takes this stack, so
+            // the forced arm and the auto arm agree. It registers the stack's full int8 charge
+            // so the handler can spread the budget over every split stack (rk_moe_split_rank).
+            const bool moe_split = a_quant && rocket_moe_native_on() && rocket_moe_split_on()
+                                && (K % 32 == 0) && (N % 32 == 0)
+                                && rk_moe_cpu_type_ok(a->type)
+                                && rocket_moe_pick_group((int)K, (int)N) > 0;
+            if (moe_split) {
+                const int    g   = rocket_moe_pick_group((int)K, (int)N);
+                const size_t per = (size_t)N * K + (size_t)N * (K / g) * sizeof(float)
+                                 + (size_t)a->nb[2];
+                rk_moe_split_register(rocket_weight_key(a), per * (size_t)a->ne[2]);
+            }
             // ROCKET_MOE=1 claims everything the handler can compute, which is the A/B arm
             // and the configuration the archived MoE measurements were taken under.
             if (moe_mode == ROCKET_MOE_FORCED) return true;
+            // The split route replaces the pre-flight's whole-stack admission and the MEAN
+            // expert's work floor with per-expert decisions in the handler, so it claims when
+            // the HOTTEST experts could clear the floors -- rocket_moe_split_hot_factor() times
+            // the mean row count. Every expert that does not clear them runs on the CPU pool,
+            // so a wrong guess here costs speed, never correctness.
+            if (moe_split) {
+                if (a->ne[2] <= 0) return false;
+                const int64_t m_hot = n_tokens * id->ne[0] / a->ne[2]
+                                    * rocket_moe_split_hot_factor();
+                if (m_hot < rocket_moe_m_bucket_env()) return false;
+                return m_hot * K * N >= (int64_t)rocket_moe_min_work_mmac() * 1000000;
+            }
 
             // AUTO (the default) narrows that to where the offload is MEASURED to win and
             // can be held in that regime. Two conditions, each of which is a loss and not

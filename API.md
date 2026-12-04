@@ -760,6 +760,39 @@ the page cache, as root, before the run:
 echo 3 > /proc/sys/vm/drop_caches
 ```
 
+### Split experts (`ROCKET_MOE_SPLIT`)
+
+`ROCKET_MOE_SPLIT=1` is an opt-in placement for MoE models whose experts are too small, or whose
+int8 stacks are too large, for the default to claim. Qwen3-30B-A3B and Gemma 4 26B-A4B both route 8
+of 128 small experts, so the default leaves every expert op on the CPU. The idea is the one
+[PolyStrata](https://github.com/simplexai-labs/PolyStrata) uses on GPU boxes: keep the experts the
+router uses most resident on the accelerator, compute the rest on the CPU at the same time, and
+never stream a cold expert's weights.
+
+- Each stack's experts are counted for `ROCKET_MOE_SPLIT_WARMUP` ops (default 1), all on the CPU,
+  then ranked by the rows they received.
+- The most-routed experts become hot, up to a quota. The quota is the stack's share of
+  `ROCKET_MOE_CACHE_MB` after the budget is spread over every split stack, so each layer gets the
+  same fraction. An expert whose mean rows per op would not meet `ROCKET_MOE_MIN_WORK` is never hot.
+- Per op, a hot expert whose rows meet `ROCKET_MOE_MIN_WORK` runs on the NPU's resident int8 route.
+  Every other expert runs on a CPU pool of `ROCKET_MOE_SPLIT_THREADS` workers (default: the big
+  cores less one) with ggml-cpu's own quantized dot product, while the NPU works.
+- No expert takes the fp16 dequant route. An expert the NPU side refuses runs on the pool instead.
+- The op is claimed when `ROCKET_MOE_SPLIT_HOT` (default 3) times the mean expert's rows would meet
+  both size minimums. Decode is still gated off by `ROCKET_MOE_MIN_TOKENS`.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `ROCKET_MOE_SPLIT` | off | `1` turns the split route on. |
+| `ROCKET_MOE_SPLIT_WARMUP` | `1` | Ops counted per stack before ranking. |
+| `ROCKET_MOE_SPLIT_THREADS` | big cores - 1 | Size of the cold-expert CPU pool. |
+| `ROCKET_MOE_SPLIT_HOT` | `3` | Hot-to-mean row ratio the claim assumes. |
+
+The teardown prints a `[moe-split]` line with the dispatches and rows on each side and how long the
+NPU loop waited on the pool. This route is unmeasured on hardware [expected]; the host gate in
+`test-rocket-internals` checks the ranking, the quota and the CPU side's numerics. It is expected to
+need `-ub 2048` on the 128-expert models, where the hottest experts first clear the work floor.
+
 ### Size minimums
 
 Residency alone does not make the offload faster. The rows an expert receives are
